@@ -1,0 +1,654 @@
+<script>
+/*
+ * VectorCraft Web — document model.
+ *
+ * The document in memory IS the `.vectorcraft` JSON (format "vectorcraft", version 4) that the
+ * desktop VectorCraft app reads and writes. Everything the editor does not understand is kept
+ * untouched, so a round trip through this editor preserves effects, swatches, symbols, etc.
+ *
+ *   root = { format, version, generator, document: { artboards, layers, next_id, ... }, images }
+ *   node = { id, name?, visible?, locked?, opacity?, blend?, appearance?: { items, effects? }, kind }
+ *   kind.type: layer | group | path | compound | text | blend | repeat | envelope | mesh | ...
+ *   path = { subpaths: [{ anchors: [{ p:[x,y], in?:[x,y], out?:[x,y], kind? }], closed }] }
+ *   affine = [a, b, c, d, e, f]   (x' = a·x + c·y + e,  y' = b·x + d·y + f — SVG's matrix order)
+ */
+var VC = window.VC || (window.VC = {});
+
+/* ---------------------------------------------------------------- affine */
+VC.Aff = {
+  I: function () { return [1, 0, 0, 1, 0, 0]; },
+  mul: function (m, n) { // m ∘ n : apply n first, then m
+    return [
+      m[0] * n[0] + m[2] * n[1], m[1] * n[0] + m[3] * n[1],
+      m[0] * n[2] + m[2] * n[3], m[1] * n[2] + m[3] * n[3],
+      m[0] * n[4] + m[2] * n[5] + m[4], m[1] * n[4] + m[3] * n[5] + m[5]
+    ];
+  },
+  apply: function (m, p) { return [m[0] * p[0] + m[2] * p[1] + m[4], m[1] * p[0] + m[3] * p[1] + m[5]]; },
+  applyVec: function (m, v) { return [m[0] * v[0] + m[2] * v[1], m[1] * v[0] + m[3] * v[1]]; },
+  inv: function (m) {
+    var det = m[0] * m[3] - m[1] * m[2];
+    if (Math.abs(det) < 1e-12) return VC.Aff.I();
+    var a = m[3] / det, b = -m[1] / det, c = -m[2] / det, d = m[0] / det;
+    return [a, b, c, d, -(a * m[4] + c * m[5]), -(b * m[4] + d * m[5])];
+  },
+  translate: function (dx, dy) { return [1, 0, 0, 1, dx, dy]; },
+  scaleAt: function (sx, sy, cx, cy) { return [sx, 0, 0, sy, cx - sx * cx, cy - sy * cy]; },
+  rotateAt: function (deg, cx, cy) {
+    var r = deg * Math.PI / 180, c = Math.cos(r), s = Math.sin(r);
+    return [c, s, -s, c, cx - c * cx + s * cy, cy - s * cx - c * cy];
+  },
+  isIdentity: function (m) {
+    return Math.abs(m[0] - 1) < 1e-12 && Math.abs(m[1]) < 1e-12 && Math.abs(m[2]) < 1e-12 &&
+      Math.abs(m[3] - 1) < 1e-12 && Math.abs(m[4]) < 1e-12 && Math.abs(m[5]) < 1e-12;
+  },
+  /** Mean scale factor (for stroke widths). */
+  meanScale: function (m) { return Math.sqrt(Math.abs(m[0] * m[3] - m[1] * m[2])); },
+  toSvg: function (m) { return 'matrix(' + m.map(VC.num).join(' ') + ')'; }
+};
+
+VC.num = function (v) {
+  if (!isFinite(v)) return '0';
+  var s = (Math.round(v * 1000) / 1000).toString();
+  return s === '-0' ? '0' : s;
+};
+VC.round = function (v, d) { var k = Math.pow(10, d == null ? 3 : d); return Math.round(v * k) / k; };
+VC.clone = function (o) { return o == null ? o : JSON.parse(JSON.stringify(o)); };
+VC.clamp = function (v, a, b) { return Math.max(a, Math.min(b, v)); };
+
+/* ---------------------------------------------------------------- color */
+VC.Color = {
+  /** Document color → [r,g,b] in 0..1. */
+  rgb: function (c) {
+    if (!c) return [0, 0, 0];
+    switch (c.model) {
+      case 'rgb': return [c.r, c.g, c.b];
+      case 'gray': return [1 - c.k, 1 - c.k, 1 - c.k]; // k is the amount of black ink
+      case 'cmyk': return [(1 - c.c) * (1 - c.k), (1 - c.m) * (1 - c.k), (1 - c.y) * (1 - c.k)];
+      case 'lab': return VC.Color.labToRgb(c.l, c.a, c.b);
+      case 'hsb': return VC.Color.hsbToRgb(c.h, c.s, c.b);
+      default:
+        if (c.r != null) return [c.r, c.g, c.b];
+        return [0, 0, 0];
+    }
+  },
+  css: function (c) {
+    var v = VC.Color.rgb(c);
+    return VC.Color.toHex(v);
+  },
+  toHex: function (v) {
+    return '#' + v.map(function (x) {
+      var h = Math.round(VC.clamp(x, 0, 1) * 255).toString(16);
+      return h.length < 2 ? '0' + h : h;
+    }).join('');
+  },
+  fromHex: function (hex) {
+    hex = String(hex || '#000000').replace('#', '');
+    if (hex.length === 3) hex = hex.split('').map(function (h) { return h + h; }).join('');
+    var n = parseInt(hex, 16) || 0;
+    return { model: 'rgb', r: VC.round(((n >> 16) & 255) / 255, 7), g: VC.round(((n >> 8) & 255) / 255, 7), b: VC.round((n & 255) / 255, 7) };
+  },
+  /** Parses a CSS color ("#rgb", "rgb()", named) into a document color, or null. */
+  fromCss: function (s) {
+    if (!s || s === 'none' || s === 'transparent') return null;
+    var ctx = VC.Color._ctx || (VC.Color._ctx = document.createElement('canvas').getContext('2d'));
+    ctx.fillStyle = '#000000';
+    ctx.fillStyle = s;
+    var v = ctx.fillStyle;
+    if (v[0] === '#') return VC.Color.fromHex(v);
+    var m = v.match(/rgba?\(([^)]+)\)/);
+    if (!m) return VC.Color.fromHex('#000000');
+    var p = m[1].split(',').map(parseFloat);
+    return { model: 'rgb', r: p[0] / 255, g: p[1] / 255, b: p[2] / 255 };
+  },
+  lerp: function (c1, c2, t) {
+    var a = VC.Color.rgb(c1), b = VC.Color.rgb(c2);
+    return { model: 'rgb', r: a[0] + (b[0] - a[0]) * t, g: a[1] + (b[1] - a[1]) * t, b: a[2] + (b[2] - a[2]) * t };
+  },
+  hsbToRgb: function (h, s, b) {
+    h = ((h % 360) + 360) % 360 / 60; var i = Math.floor(h), f = h - i;
+    var p = b * (1 - s), q = b * (1 - s * f), t = b * (1 - s * (1 - f));
+    return [[b, t, p], [q, b, p], [p, b, t], [p, q, b], [t, p, b], [b, p, q]][i % 6];
+  },
+  labToRgb: function (L, A, B) {
+    var y = (L + 16) / 116, x = A / 500 + y, z = y - B / 200;
+    function f(t) { return t * t * t > 0.008856 ? t * t * t : (t - 16 / 116) / 7.787; }
+    x = 0.95047 * f(x); y = f(y); z = 1.08883 * f(z);
+    var r = x * 3.2406 + y * -1.5372 + z * -0.4986, g = x * -0.9689 + y * 1.8758 + z * 0.0415, b = x * 0.0557 + y * -0.2040 + z * 1.0570;
+    function gam(c) { return c > 0.0031308 ? 1.055 * Math.pow(c, 1 / 2.4) - 0.055 : 12.92 * c; }
+    return [gam(r), gam(g), gam(b)];
+  }
+};
+
+/* ---------------------------------------------------------------- paints & appearance */
+VC.Paint = {
+  none: function () { return { type: 'none' }; },
+  solid: function (hexOrColor) {
+    return { type: 'solid', color: typeof hexOrColor === 'string' ? VC.Color.fromHex(hexOrColor) : hexOrColor };
+  },
+  linear: function (stops, angle) {
+    return { type: 'gradient', gradient: { kind: 'Linear', stops: stops }, angle: angle || 0 };
+  },
+  radial: function (stops) {
+    return { type: 'gradient', gradient: { kind: 'Radial', stops: stops }, angle: 0 };
+  },
+  stop: function (offset, hex, opacity) {
+    return { offset: offset, color: VC.Color.fromHex(hex), opacity: opacity == null ? 1 : opacity, midpoint: 0.5 };
+  },
+  /** A representative CSS color for a paint (first stop for gradients). */
+  css: function (p) {
+    if (!p || p.type === 'none') return 'none';
+    if (p.type === 'solid') return VC.Color.css(p.color);
+    if (p.type === 'gradient' && p.gradient && p.gradient.stops && p.gradient.stops.length) return VC.Color.css(p.gradient.stops[0].color);
+    return '#808080';
+  }
+};
+
+VC.Appearance = {
+  make: function (fill, stroke, width) {
+    return { items: [
+      { kind: 'fill', paint: fill || VC.Paint.none() },
+      { kind: 'stroke', paint: stroke || VC.Paint.none(), width: width == null ? 1 : width }
+    ] };
+  },
+  fillItem: function (node, create) {
+    var ap = node.appearance;
+    if (!ap || !ap.items) { if (!create) return null; ap = node.appearance = { items: [] }; }
+    for (var i = 0; i < ap.items.length; i++) if (ap.items[i].kind === 'fill') return ap.items[i];
+    if (!create) return null;
+    var it = { kind: 'fill', paint: VC.Paint.none() };
+    ap.items.unshift(it);
+    return it;
+  },
+  strokeItem: function (node, create) {
+    var ap = node.appearance;
+    if (!ap || !ap.items) { if (!create) return null; ap = node.appearance = { items: [] }; }
+    for (var i = 0; i < ap.items.length; i++) if (ap.items[i].kind === 'stroke') return ap.items[i];
+    if (!create) return null;
+    var it = { kind: 'stroke', paint: VC.Paint.none(), width: 1 };
+    ap.items.push(it);
+    return it;
+  }
+};
+
+/* ---------------------------------------------------------------- document */
+VC.Doc = {
+  create: function (w, h, title) {
+    var now = Math.floor(Date.now() / 1000);
+    return {
+      format: 'vectorcraft',
+      version: 4,
+      generator: 'VectorCraft Web (Apps Script)',
+      document: {
+        version: 1,
+        title: title || 'Untitled',
+        units: 'Points',
+        color_mode: 'Rgb',
+        artboards: [{ id: 1, name: 'Artboard 1', rect: { x0: 0, y0: 0, x1: w || 800, y1: h || 600 },
+          show_center_mark: false, show_cross_hairs: false }],
+        layers: [{ id: 2, name: 'Layer 1', kind: { type: 'layer', color: { Preset: 0 }, template: false, printable: true, children: [] } }],
+        swatches: [], swatch_groups: [], graphic_styles: [], symbols: [], guides: [],
+        next_id: 3,
+        metadata: { author: '', authorTitle: '', description: '', keywords: [], rating: 0, copyrightStatus: 'unknown',
+          copyrightNotice: '', copyrightUrl: '', created: now, modified: now }
+      },
+      images: []
+    };
+  },
+
+  /** Validates a parsed file; throws with a readable message when it is not a VectorCraft document. */
+  check: function (root) {
+    if (!root || typeof root !== 'object') throw new Error('JSON ではありません');
+    if (root.format !== 'vectorcraft' || !root.document) throw new Error('VectorCraft の文書ではありません (format が "vectorcraft" ではありません)');
+    var d = root.document;
+    if (!Array.isArray(d.layers)) d.layers = [];
+    if (!Array.isArray(d.artboards) || !d.artboards.length) d.artboards = [{ id: 1, name: 'Artboard 1', rect: { x0: 0, y0: 0, x1: 800, y1: 600 } }];
+    if (!d.layers.length) d.layers.push({ id: VC.Doc.maxId(root) + 1, name: 'Layer 1', kind: { type: 'layer', children: [] } });
+    var max = VC.Doc.maxId(root);
+    if (!(d.next_id > max)) d.next_id = max + 1;
+    return root;
+  },
+
+  maxId: function (root) {
+    var m = 0;
+    (root.document.artboards || []).forEach(function (a) { if (a.id > m) m = a.id; });
+    VC.Doc.walk(root.document.layers, function (n) { if (typeof n.id === 'number' && n.id > m) m = n.id; });
+    return m;
+  },
+
+  newId: function (root) { var d = root.document; var id = d.next_id || (VC.Doc.maxId(root) + 1); d.next_id = id + 1; return id; },
+
+  /** The child list of a container node (the array itself, so callers may splice it), or null. */
+  children: function (n) {
+    var k = n && n.kind;
+    if (!k) return null;
+    switch (k.type) {
+      case 'layer': case 'group': case 'compound': case 'blend':
+        return k.children || (k.children = []);
+      case 'repeat': return k.source || null;
+      case 'envelope': return k.content || null;
+      default: return Array.isArray(k.children) ? k.children : null;
+    }
+  },
+
+  isContainer: function (n) { return !!VC.Doc.children(n); },
+
+  /** Visits every node depth-first: fn(node, parentArray, index, parentNode, depth). Return false to skip children. */
+  walk: function (list, fn, parent, depth) {
+    if (!list) return;
+    depth = depth || 0;
+    for (var i = 0; i < list.length; i++) {
+      var n = list[i];
+      if (fn(n, list, i, parent || null, depth) === false) continue;
+      var ch = VC.Doc.children(n);
+      if (ch) VC.Doc.walk(ch, fn, n, depth + 1);
+    }
+  },
+
+  /** {node, list, index, parent, layer} for an id, or null. */
+  find: function (root, id) {
+    var res = null;
+    function rec(list, parent, layer) {
+      for (var i = 0; i < list.length && !res; i++) {
+        var n = list[i];
+        var lay = layer || n;
+        if (n.id === id) { res = { node: n, list: list, index: i, parent: parent, layer: lay }; return; }
+        var ch = VC.Doc.children(n);
+        if (ch) rec(ch, n, lay);
+      }
+    }
+    rec(root.document.layers, null, null);
+    return res;
+  },
+
+  /** Ids of the ancestors of id, nearest last (layer first). */
+  ancestors: function (root, id) {
+    var path = [];
+    function rec(list, stack) {
+      for (var i = 0; i < list.length; i++) {
+        var n = list[i];
+        if (n.id === id) { path = stack.slice(); return true; }
+        var ch = VC.Doc.children(n);
+        if (ch && rec(ch, stack.concat([n.id]))) return true;
+      }
+      return false;
+    }
+    rec(root.document.layers, []);
+    return path;
+  },
+
+  /** Gives a pasted / duplicated subtree fresh ids. */
+  reassignIds: function (root, node) {
+    VC.Doc.walk([node], function (n) { if (typeof n.id === 'number') n.id = VC.Doc.newId(root); });
+    return node;
+  },
+
+  /** Is this node and every ancestor visible / unlocked? */
+  isEffectivelyVisible: function (root, id) {
+    var anc = VC.Doc.ancestors(root, id).concat([id]);
+    for (var i = 0; i < anc.length; i++) { var f = VC.Doc.find(root, anc[i]); if (f && f.node.visible === false) return false; }
+    return true;
+  },
+  isEffectivelyLocked: function (root, id) {
+    var anc = VC.Doc.ancestors(root, id).concat([id]);
+    for (var i = 0; i < anc.length; i++) { var f = VC.Doc.find(root, anc[i]); if (f && f.node.locked) return true; }
+    return false;
+  },
+
+  kindLabel: function (n) {
+    var t = n.kind && n.kind.type;
+    var map = { layer: 'レイヤー', group: 'グループ', path: 'パス', compound: '複合パス', text: 'テキスト', blend: 'ブレンド',
+      repeat: 'リピート', envelope: 'エンベロープ', mesh: 'メッシュ', image: '画像', symbol: 'シンボル' };
+    if (t === 'group' && n.kind.clip) return 'クリップグループ';
+    if (t === 'path' && n.kind.live) {
+      var s = n.kind.live.shape;
+      return { rectangle: '長方形', ellipse: '楕円', polygon: '多角形', star: 'スター', line: '直線' }[s] || 'パス';
+    }
+    return map[t] || t || '?';
+  },
+
+  displayName: function (n) {
+    if (n.name) return n.name;
+    if (n.kind && n.kind.type === 'text') {
+      var t = (n.kind.runs || []).map(function (r) { return r.text; }).join('').replace(/\s+/g, ' ').trim();
+      if (t) return t.length > 24 ? t.slice(0, 24) + '…' : t;
+    }
+    return '<' + VC.Doc.kindLabel(n) + '>';
+  }
+};
+
+/* ---------------------------------------------------------------- geometry */
+VC.Geo = {
+  /** SVG path data for a VectorCraft path ({subpaths}). */
+  pathD: function (path) {
+    if (!path || !path.subpaths) return '';
+    var out = [];
+    path.subpaths.forEach(function (sp) {
+      var a = sp.anchors;
+      if (!a || !a.length) return;
+      out.push('M' + VC.num(a[0].p[0]) + ' ' + VC.num(a[0].p[1]));
+      var n = a.length, segs = sp.closed ? n : n - 1;
+      for (var i = 0; i < segs; i++) {
+        var p = a[i], q = a[(i + 1) % n];
+        if (p.out || q.in) {
+          var c1 = p.out || p.p, c2 = q.in || q.p;
+          out.push('C' + VC.num(c1[0]) + ' ' + VC.num(c1[1]) + ' ' + VC.num(c2[0]) + ' ' + VC.num(c2[1]) + ' ' + VC.num(q.p[0]) + ' ' + VC.num(q.p[1]));
+        } else if (!(sp.closed && i === n - 1)) {
+          out.push('L' + VC.num(q.p[0]) + ' ' + VC.num(q.p[1]));
+        }
+      }
+      if (sp.closed) out.push('Z');
+    });
+    return out.join(' ');
+  },
+
+  /** Cubic Bézier point. */
+  cubic: function (p0, p1, p2, p3, t) {
+    var u = 1 - t;
+    return [u * u * u * p0[0] + 3 * u * u * t * p1[0] + 3 * u * t * t * p2[0] + t * t * t * p3[0],
+      u * u * u * p0[1] + 3 * u * u * t * p1[1] + 3 * u * t * t * p2[1] + t * t * t * p3[1]];
+  },
+
+  /** Iterates the segments of a subpath: fn(p0, c1, c2, p3, i) (c1/c2 equal the ends for lines). */
+  segments: function (sp, fn) {
+    var a = sp.anchors, n = a.length;
+    if (n < 2) return;
+    var segs = sp.closed ? n : n - 1;
+    for (var i = 0; i < segs; i++) {
+      var p = a[i], q = a[(i + 1) % n];
+      fn(p.p, p.out || p.p, q.in || q.p, q.p, i);
+    }
+  },
+
+  /** Polyline approximation of a path (array of point arrays per subpath). */
+  flatten: function (path, steps) {
+    steps = steps || 12;
+    return (path.subpaths || []).map(function (sp) {
+      var pts = [];
+      if (!sp.anchors.length) return pts;
+      pts.push(sp.anchors[0].p.slice());
+      VC.Geo.segments(sp, function (p0, c1, c2, p3) {
+        var line = c1 === p0 && c2 === p3;
+        if (line) { pts.push(p3.slice()); return; }
+        for (var k = 1; k <= steps; k++) pts.push(VC.Geo.cubic(p0, c1, c2, p3, k / steps));
+      });
+      return pts;
+    });
+  },
+
+  /** Exact bounds of a path: {x, y, w, h} or null. */
+  pathBounds: function (path) {
+    var b = VC.Geo.emptyBounds();
+    (path.subpaths || []).forEach(function (sp) {
+      if (sp.anchors.length === 1) VC.Geo.addPoint(b, sp.anchors[0].p);
+      VC.Geo.segments(sp, function (p0, c1, c2, p3) {
+        VC.Geo.addPoint(b, p0); VC.Geo.addPoint(b, p3);
+        if (c1 === p0 && c2 === p3) return;
+        for (var d = 0; d < 2; d++) {
+          // derivative roots of the cubic in dimension d
+          var a = -p0[d] + 3 * c1[d] - 3 * c2[d] + p3[d], bb = 2 * (p0[d] - 2 * c1[d] + c2[d]), c = c1[d] - p0[d];
+          var ts = [];
+          if (Math.abs(a) < 1e-12) { if (Math.abs(bb) > 1e-12) ts.push(-c / bb); }
+          else {
+            var disc = bb * bb - 4 * a * c;
+            if (disc >= 0) { var sq = Math.sqrt(disc); ts.push((-bb + sq) / (2 * a), (-bb - sq) / (2 * a)); }
+          }
+          ts.forEach(function (t) { if (t > 0 && t < 1) VC.Geo.addPoint(b, VC.Geo.cubic(p0, c1, c2, p3, t)); });
+        }
+      });
+    });
+    return VC.Geo.finishBounds(b);
+  },
+
+  emptyBounds: function () { return { x0: Infinity, y0: Infinity, x1: -Infinity, y1: -Infinity }; },
+  addPoint: function (b, p) {
+    if (p[0] < b.x0) b.x0 = p[0]; if (p[0] > b.x1) b.x1 = p[0];
+    if (p[1] < b.y0) b.y0 = p[1]; if (p[1] > b.y1) b.y1 = p[1];
+  },
+  finishBounds: function (b) {
+    if (!isFinite(b.x0)) return null;
+    return { x: b.x0, y: b.y0, w: b.x1 - b.x0, h: b.y1 - b.y0 };
+  },
+  union: function (a, b) {
+    if (!a) return b; if (!b) return a;
+    var x0 = Math.min(a.x, b.x), y0 = Math.min(a.y, b.y);
+    return { x: x0, y: y0, w: Math.max(a.x + a.w, b.x + b.w) - x0, h: Math.max(a.y + a.h, b.y + b.h) - y0 };
+  },
+  intersects: function (a, b) {
+    return a.x <= b.x + b.w && b.x <= a.x + a.w && a.y <= b.y + b.h && b.y <= a.y + a.h;
+  },
+
+  /** Signed area (positive = clockwise on screen, y down) of a flattened subpath. */
+  signedArea: function (pts) {
+    var s = 0;
+    for (var i = 0; i < pts.length; i++) { var p = pts[i], q = pts[(i + 1) % pts.length]; s += p[0] * q[1] - q[0] * p[1]; }
+    return s / 2;
+  },
+
+  reverseSubpath: function (sp) {
+    sp.anchors.reverse();
+    sp.anchors.forEach(function (a) { var t = a.in; a.in = a.out; a.out = t; if (!a.in) delete a.in; if (!a.out) delete a.out; });
+    return sp;
+  },
+
+  /* ----- shape builders (all return {subpaths}) */
+  rect: function (x, y, w, h, r) {
+    if (!r || r <= 0) {
+      return { subpaths: [{ anchors: [{ p: [x, y] }, { p: [x + w, y] }, { p: [x + w, y + h] }, { p: [x, y + h] }], closed: true }] };
+    }
+    r = Math.min(r, Math.abs(w) / 2, Math.abs(h) / 2);
+    var k = r * 0.5522847498;
+    return { subpaths: [{ closed: true, anchors: [
+      { p: [x + r, y], in: [x + r - k, y] }, { p: [x + w - r, y], out: [x + w - r + k, y] },
+      { p: [x + w, y + r], in: [x + w, y + r - k] }, { p: [x + w, y + h - r], out: [x + w, y + h - r + k] },
+      { p: [x + w - r, y + h], in: [x + w - r + k, y + h] }, { p: [x + r, y + h], out: [x + r - k, y + h] },
+      { p: [x, y + h - r], in: [x, y + h - r + k] }, { p: [x, y + r], out: [x, y + r - k] }
+    ] }] };
+  },
+  ellipse: function (cx, cy, rx, ry) {
+    var kx = rx * 0.5522847498, ky = ry * 0.5522847498;
+    return { subpaths: [{ closed: true, anchors: [
+      { p: [cx, cy - ry], in: [cx - kx, cy - ry], out: [cx + kx, cy - ry], kind: 'Smooth' },
+      { p: [cx + rx, cy], in: [cx + rx, cy - ky], out: [cx + rx, cy + ky], kind: 'Smooth' },
+      { p: [cx, cy + ry], in: [cx + kx, cy + ry], out: [cx - kx, cy + ry], kind: 'Smooth' },
+      { p: [cx - rx, cy], in: [cx - rx, cy + ky], out: [cx - rx, cy - ky], kind: 'Smooth' }
+    ] }] };
+  },
+  polygon: function (cx, cy, r, sides, rot) {
+    var a = [];
+    for (var i = 0; i < sides; i++) {
+      var t = (rot || 0) + i * 2 * Math.PI / sides - Math.PI / 2;
+      a.push({ p: [cx + r * Math.cos(t), cy + r * Math.sin(t)] });
+    }
+    return { subpaths: [{ anchors: a, closed: true }] };
+  },
+  star: function (cx, cy, r1, r2, points, rot) {
+    var a = [];
+    for (var i = 0; i < points * 2; i++) {
+      var t = (rot || 0) + i * Math.PI / points - Math.PI / 2, r = i % 2 ? r2 : r1;
+      a.push({ p: [cx + r * Math.cos(t), cy + r * Math.sin(t)] });
+    }
+    return { subpaths: [{ anchors: a, closed: true }] };
+  },
+
+  /* ----- freehand: Ramer–Douglas–Peucker then Catmull-Rom → Bézier */
+  simplify: function (pts, tol) {
+    if (pts.length < 3) return pts.slice();
+    function rdp(s, e, out) {
+      var maxD = 0, idx = -1, a = pts[s], b = pts[e];
+      var dx = b[0] - a[0], dy = b[1] - a[1], len = Math.hypot(dx, dy) || 1e-9;
+      for (var i = s + 1; i < e; i++) {
+        var d = Math.abs((pts[i][0] - a[0]) * dy - (pts[i][1] - a[1]) * dx) / len;
+        if (d > maxD) { maxD = d; idx = i; }
+      }
+      if (maxD > tol && idx > 0) { rdp(s, idx, out); out.pop(); rdp(idx, e, out); }
+      else { out.push(a, b); }
+      return out;
+    }
+    return rdp(0, pts.length - 1, []);
+  },
+  smoothAnchors: function (pts, closed) {
+    var n = pts.length, a = [];
+    for (var i = 0; i < n; i++) {
+      var p = pts[i];
+      var prev = pts[closed ? (i - 1 + n) % n : Math.max(0, i - 1)];
+      var next = pts[closed ? (i + 1) % n : Math.min(n - 1, i + 1)];
+      var tx = (next[0] - prev[0]) / 6, ty = (next[1] - prev[1]) / 6;
+      var an = { p: [p[0], p[1]] };
+      if (closed || i > 0) an.in = [p[0] - tx, p[1] - ty];
+      if (closed || i < n - 1) an.out = [p[0] + tx, p[1] + ty];
+      if (an.in && an.out) an.kind = 'Smooth';
+      a.push(an);
+    }
+    return a;
+  }
+};
+
+/* ---------------------------------------------------------------- transforms */
+VC.Xform = {
+  /** Applies affine m to a node in place (geometry is stored in document space). */
+  node: function (n, m, opts) {
+    opts = opts || {};
+    var k = n.kind || {};
+    var A = VC.Aff;
+    function pt(p) { return p ? A.apply(m, p) : p; }
+    function anchors(path) {
+      (path && path.subpaths || []).forEach(function (sp) {
+        sp.anchors.forEach(function (a) { a.p = pt(a.p); if (a.in) a.in = pt(a.in); if (a.out) a.out = pt(a.out); });
+      });
+    }
+    switch (k.type) {
+      case 'path':
+        anchors(k.path);
+        if (k.live && k.live.xf) k.live.xf = A.mul(m, k.live.xf);
+        break;
+      case 'text':
+        k.xf = A.mul(m, k.xf || A.I());
+        break;
+      case 'mesh':
+        (k.points || []).forEach(function (q) {
+          var p = A.apply(m, [q.p.x, q.p.y]); q.p.x = p[0]; q.p.y = p[1];
+          (q.handles || []).forEach(function (h) { if (h) { var r = A.apply(m, [h.x, h.y]); h.x = r[0]; h.y = r[1]; } });
+        });
+        break;
+      case 'repeat':
+        if (k.kind && k.kind.center) { var c = A.apply(m, [k.kind.center.x, k.kind.center.y]); k.kind.center.x = c[0]; k.kind.center.y = c[1]; }
+        if (k.kind && k.kind.radius) k.kind.radius *= A.meanScale(m);
+        break;
+      case 'image':
+        if (k.xf) k.xf = A.mul(m, k.xf);
+        break;
+    }
+    // gradient geometry is absolute too
+    if (n.appearance && n.appearance.items) {
+      n.appearance.items.forEach(function (it) {
+        var g = it.paint && it.paint.geom;
+        if (g && g.start && g.end) {
+          var s = A.apply(m, [g.start.x, g.start.y]), e = A.apply(m, [g.end.x, g.end.y]);
+          g.start = { x: s[0], y: s[1] }; g.end = { x: e[0], y: e[1] };
+        }
+        if (opts.scaleStrokes && it.kind === 'stroke' && it.width) it.width = it.width * A.meanScale(m);
+      });
+    }
+    var ch = VC.Doc.children(n);
+    if (ch) ch.forEach(function (c) { VC.Xform.node(c, m, opts); });
+    if (k.type === 'blend' && k.spine) anchors(k.spine);
+    return n;
+  }
+};
+
+/* ---------------------------------------------------------------- SVG path parsing (for import) */
+VC.SvgPath = {
+  /** Parses SVG path data into a VectorCraft path. */
+  parse: function (d) {
+    var toks = String(d || '').match(/[a-zA-Z]|[-+]?(?:\d*\.\d+|\d+\.?)(?:[eE][-+]?\d+)?/g) || [];
+    var i = 0, cmd = '', subpaths = [], cur = null, x = 0, y = 0, sx = 0, sy = 0, lc = null, lq = null;
+    function num() { return parseFloat(toks[i++]); }
+    function isNum() { return i < toks.length && !/^[a-zA-Z]$/.test(toks[i]); }
+    function start(px, py) { cur = { anchors: [{ p: [px, py] }], closed: false }; subpaths.push(cur); sx = px; sy = py; }
+    function lineTo(px, py) { if (!cur) start(x, y); cur.anchors.push({ p: [px, py] }); }
+    function curveTo(c1, c2, p) {
+      if (!cur) start(x, y);
+      var last = cur.anchors[cur.anchors.length - 1];
+      last.out = c1; cur.anchors.push({ p: p, in: c2 });
+    }
+    while (i < toks.length) {
+      if (/^[a-zA-Z]$/.test(toks[i])) cmd = toks[i++];
+      var rel = cmd === cmd.toLowerCase(), C = cmd.toUpperCase();
+      var ox = rel ? x : 0, oy = rel ? y : 0;
+      switch (C) {
+        case 'M': { var mx = num() + ox, my = num() + oy; start(mx, my); x = mx; y = my; cmd = rel ? 'l' : 'L'; lc = lq = null; break; }
+        case 'L': { var lx = num() + ox, ly = num() + oy; lineTo(lx, ly); x = lx; y = ly; lc = lq = null; break; }
+        case 'H': { var hx = num() + ox; lineTo(hx, y); x = hx; lc = lq = null; break; }
+        case 'V': { var vy = num() + oy; lineTo(x, vy); y = vy; lc = lq = null; break; }
+        case 'C': {
+          var c1 = [num() + ox, num() + oy], c2 = [num() + ox, num() + oy], p = [num() + ox, num() + oy];
+          curveTo(c1, c2, p); x = p[0]; y = p[1]; lc = c2; lq = null; break;
+        }
+        case 'S': {
+          var r1 = lc ? [2 * x - lc[0], 2 * y - lc[1]] : [x, y];
+          var s2 = [num() + ox, num() + oy], sp = [num() + ox, num() + oy];
+          curveTo(r1, s2, sp); x = sp[0]; y = sp[1]; lc = s2; lq = null; break;
+        }
+        case 'Q': case 'T': {
+          var q = C === 'Q' ? [num() + ox, num() + oy] : (lq ? [2 * x - lq[0], 2 * y - lq[1]] : [x, y]);
+          var qp = [num() + ox, num() + oy];
+          curveTo([x + 2 / 3 * (q[0] - x), y + 2 / 3 * (q[1] - y)], [qp[0] + 2 / 3 * (q[0] - qp[0]), qp[1] + 2 / 3 * (q[1] - qp[1])], qp);
+          x = qp[0]; y = qp[1]; lq = q; lc = null; break;
+        }
+        case 'A': {
+          var rx = num(), ry = num(), rotA = num(), large = num(), sweep = num(), ax = num() + ox, ay = num() + oy;
+          VC.SvgPath.arcToCubics(x, y, rx, ry, rotA, large, sweep, ax, ay).forEach(function (c) { curveTo(c[0], c[1], c[2]); });
+          x = ax; y = ay; lc = lq = null; break;
+        }
+        case 'Z': {
+          if (cur) {
+            var f = cur.anchors[0], l = cur.anchors[cur.anchors.length - 1];
+            if (cur.anchors.length > 1 && Math.abs(f.p[0] - l.p[0]) < 1e-6 && Math.abs(f.p[1] - l.p[1]) < 1e-6) {
+              if (l.in) f.in = l.in;
+              cur.anchors.pop();
+            }
+            cur.closed = true;
+          }
+          x = sx; y = sy; cur = null; lc = lq = null;
+          if (isNum()) { /* malformed: numbers after Z */ i++; }
+          continue;
+        }
+        default: i++; continue;
+      }
+    }
+    return { subpaths: subpaths.filter(function (s) { return s.anchors.length > 0; }) };
+  },
+
+  arcToCubics: function (x1, y1, rx, ry, angle, large, sweep, x2, y2) {
+    if (!rx || !ry) return [[[x1, y1], [x2, y2], [x2, y2]]];
+    var phi = angle * Math.PI / 180, cos = Math.cos(phi), sin = Math.sin(phi);
+    var dx = (x1 - x2) / 2, dy = (y1 - y2) / 2;
+    var x1p = cos * dx + sin * dy, y1p = -sin * dx + cos * dy;
+    rx = Math.abs(rx); ry = Math.abs(ry);
+    var lam = x1p * x1p / (rx * rx) + y1p * y1p / (ry * ry);
+    if (lam > 1) { rx *= Math.sqrt(lam); ry *= Math.sqrt(lam); }
+    var sign = (large == sweep) ? -1 : 1;
+    var sq = (rx * rx * ry * ry - rx * rx * y1p * y1p - ry * ry * x1p * x1p) / (rx * rx * y1p * y1p + ry * ry * x1p * x1p);
+    var coef = sign * Math.sqrt(Math.max(0, sq));
+    var cxp = coef * rx * y1p / ry, cyp = -coef * ry * x1p / rx;
+    var cx = cos * cxp - sin * cyp + (x1 + x2) / 2, cy = sin * cxp + cos * cyp + (y1 + y2) / 2;
+    function ang(ux, uy, vx, vy) {
+      var a = Math.atan2(ux * vy - uy * vx, ux * vx + uy * vy);
+      return a;
+    }
+    var t1 = ang(1, 0, (x1p - cxp) / rx, (y1p - cyp) / ry);
+    var dt = ang((x1p - cxp) / rx, (y1p - cyp) / ry, (-x1p - cxp) / rx, (-y1p - cyp) / ry);
+    if (!sweep && dt > 0) dt -= 2 * Math.PI; else if (sweep && dt < 0) dt += 2 * Math.PI;
+    var segs = Math.ceil(Math.abs(dt) / (Math.PI / 2)), out = [], step = dt / segs;
+    var k = 4 / 3 * Math.tan(step / 4);
+    function P(t) { var ct = Math.cos(t), st = Math.sin(t); return [cx + rx * ct * cos - ry * st * sin, cy + rx * ct * sin + ry * st * cos]; }
+    function D(t) { var ct = Math.cos(t), st = Math.sin(t); return [-rx * st * cos - ry * ct * sin, -rx * st * sin + ry * ct * cos]; }
+    for (var s = 0; s < segs; s++) {
+      var a = t1 + s * step, b = a + step, pa = P(a), pb = P(b), da = D(a), db = D(b);
+      out.push([[pa[0] + k * da[0], pa[1] + k * da[1]], [pb[0] - k * db[0], pb[1] - k * db[1]], pb]);
+    }
+    return out;
+  }
+};
+</script>

@@ -1,0 +1,58 @@
+<script>
+/*
+ * VectorCraft Web — storage. On Apps Script it calls the server functions in Code.gs through
+ * google.script.run (files live in Google Drive). Opened outside Apps Script (the local preview),
+ * the same calls go to the browser's localStorage, so the editor can be tried without deploying.
+ */
+var VC = window.VC || (window.VC = {});
+
+VC.Storage = (function () {
+  var onGas = typeof google !== 'undefined' && google.script && google.script.run;
+
+  function gas(fn) {
+    var args = Array.prototype.slice.call(arguments, 1);
+    return new Promise(function (resolve, reject) {
+      var r = google.script.run.withSuccessHandler(resolve).withFailureHandler(function (e) {
+        reject(e instanceof Error ? e : new Error(e && e.message || String(e)));
+      });
+      r[fn].apply(r, args);
+    });
+  }
+
+  /* ----- localStorage fallback (same API) */
+  var KEY = 'vcweb.files';
+  function readAll() { try { return JSON.parse(localStorage.getItem(KEY) || '{}'); } catch (e) { return {}; } }
+  function writeAll(o) { localStorage.setItem(KEY, JSON.stringify(o)); }
+  function info(id, f) { return { id: id, name: f.name, modified: f.modified, size: f.content ? f.content.length : 0, url: '' }; }
+  var local = {
+    listDocuments: function () {
+      var all = readAll();
+      return Promise.resolve(Object.keys(all).filter(function (id) { return /\.vectorcraft$/i.test(all[id].name); })
+        .map(function (id) { return info(id, all[id]); }).sort(function (a, b) { return b.modified - a.modified; }));
+    },
+    loadDocument: function (id) {
+      var f = readAll()[id];
+      return f ? Promise.resolve({ info: info(id, f), content: f.content }) : Promise.reject(new Error('ファイルが見つかりません'));
+    },
+    saveDocument: function (id, name, content) {
+      var all = readAll();
+      if (!/\.vectorcraft$/i.test(name)) name += '.vectorcraft';
+      id = id && all[id] ? id : 'local-' + Date.now().toString(36);
+      all[id] = { name: name, content: content, modified: Date.now() };
+      try { writeAll(all); } catch (e) { return Promise.reject(new Error('ブラウザの保存領域がいっぱいです')); }
+      return Promise.resolve(info(id, all[id]));
+    },
+    exportSvgToDrive: function () { return Promise.reject(new Error('Drive へのエクスポートは Apps Script 上でのみ使えます')); },
+    exportPngToDrive: function () { return Promise.reject(new Error('Drive へのエクスポートは Apps Script 上でのみ使えます')); },
+    trashDocument: function (id) { var all = readAll(); delete all[id]; writeAll(all); return Promise.resolve(true); }
+  };
+
+  var api = {};
+  ['listDocuments', 'loadDocument', 'saveDocument', 'exportSvgToDrive', 'exportPngToDrive', 'trashDocument'].forEach(function (fn) {
+    api[fn] = onGas ? function () { return gas.apply(null, [fn].concat(Array.prototype.slice.call(arguments))); } : local[fn];
+  });
+  api.onGas = !!onGas;
+  api.place = onGas ? 'Google Drive' : 'ブラウザ (ローカルプレビュー)';
+  return api;
+})();
+</script>

@@ -1,0 +1,2063 @@
+<script>
+/*
+ * VectorCraft Web — the editor: tools, panels, commands and shortcuts.
+ */
+(function () {
+  'use strict';
+  var A = VC.Aff, G = VC.Geo, D = VC.Doc;
+  var $ = function (s, r) { return (r || document).querySelector(s); };
+  var $$ = function (s, r) { return Array.prototype.slice.call((r || document).querySelectorAll(s)); };
+
+  /* ================================================================ state */
+  var S = {
+    root: null, fileId: null, fileName: 'Untitled.vectorcraft', dirty: false,
+    sel: [], anchors: [],            // anchors: [{id, si, ai}] (Direct Selection)
+    activeLayerId: null, isolate: null, expanded: {},
+    tool: 'select', prevTool: null,
+    view: { x: 40, y: 40, z: 1 },
+    fillActive: true,
+    defFill: VC.Paint.solid('#ffffff'), defStroke: VC.Paint.solid('#000000'), defWidth: 1,
+    outline: false, grid: false, snap: false, gridSize: 10,
+    polySides: 6, starPoints: 5, starRatio: 0.5, rectRadius: 0, blendSteps: 8,
+    undo: [], redo: [], clipboard: null, pasteCount: 0,
+    pen: null, drag: null, hover: null, artboard: 0
+  };
+  var MAX_UNDO = 60;
+
+  var canvas = $('#canvas'), viewportG = $('#viewport'), contentG = $('#content'), overlayG = $('#overlay'),
+    artboardsG = $('#artboards'), gridG = $('#gridLayer');
+
+  /* ================================================================ helpers */
+  function toast(msg, ms) {
+    var t = $('#toast'); t.textContent = msg; t.classList.add('show');
+    clearTimeout(toast._t); toast._t = setTimeout(function () { t.classList.remove('show'); }, ms || 2200);
+  }
+  function esc(s) { return VC.Render.esc(s == null ? '' : s); }
+  function find(id) { return D.find(S.root, id); }
+  function nodeOf(id) { var f = find(id); return f && f.node; }
+  function layers() { return S.root.document.layers; }
+  function activeLayer() {
+    var l = S.activeLayerId != null && nodeOf(S.activeLayerId);
+    if (!l || l.kind.type !== 'layer') { l = layers()[layers().length - 1]; S.activeLayerId = l.id; }
+    return l;
+  }
+  function snapPt(p) {
+    if (!S.snap) return p;
+    var g = S.gridSize; return [Math.round(p[0] / g) * g, Math.round(p[1] / g) * g];
+  }
+  function toDoc(e) {
+    var r = canvas.getBoundingClientRect();
+    return [(e.clientX - r.left - S.view.x) / S.view.z, (e.clientY - r.top - S.view.y) / S.view.z];
+  }
+  function toScreen(p) { return [p[0] * S.view.z + S.view.x, p[1] * S.view.z + S.view.y]; }
+  function px(n) { return n / S.view.z; } // screen pixels → document units
+
+  function isPaintable(n) { var t = n && n.kind && n.kind.type; return t === 'path' || t === 'compound' || t === 'text'; }
+  /** Nodes whose paint the Fill/Stroke controls change: paintable nodes in the selection, or inside selected groups. */
+  function paintTargets(ids) {
+    var out = [];
+    (ids || S.sel).forEach(function (id) {
+      var n = nodeOf(id); if (!n) return;
+      if (isPaintable(n)) { out.push(n); return; }
+      D.walk(D.children(n) || [], function (c) {
+        if (c.kind && c.kind.clipping) return false;
+        if (isPaintable(c)) { out.push(c); return false; }
+      });
+    });
+    return out;
+  }
+
+  /* ================================================================ undo */
+  function snapshot() { return JSON.stringify({ doc: S.root.document, sel: S.sel, layer: S.activeLayerId }); }
+  function pushUndo() {
+    S.undo.push(snapshot()); if (S.undo.length > MAX_UNDO) S.undo.shift();
+    S.redo.length = 0;
+  }
+  function restore(snap) {
+    var o = JSON.parse(snap);
+    S.root.document = o.doc; S.sel = o.sel.filter(function (id) { return !!find(id); }); S.activeLayerId = o.layer;
+    S.anchors = []; S.pen = null;
+  }
+  function undo() { if (!S.undo.length) return; S.redo.push(snapshot()); restore(S.undo.pop()); changed(); }
+  function redo() { if (!S.redo.length) return; S.undo.push(snapshot()); restore(S.redo.pop()); changed(); }
+
+  /* ================================================================ rendering */
+  function applyView() {
+    viewportG.setAttribute('transform', 'translate(' + S.view.x + ' ' + S.view.y + ') scale(' + S.view.z + ')');
+    $('#statusZoom').textContent = Math.round(S.view.z * 100) + '%';
+    var gp = $('#gridPat path'); if (gp) gp.setAttribute('stroke-width', '0.5');
+    drawOverlay();
+    positionTextEditor();
+  }
+
+  function renderArtboards() {
+    var s = '';
+    S.root.document.artboards.forEach(function (ab, i) {
+      var r = ab.rect, w = r.x1 - r.x0, h = r.y1 - r.y0;
+      s += '<rect class="artboard-bg" x="' + r.x0 + '" y="' + r.y0 + '" width="' + w + '" height="' + h + '"/>';
+    });
+    artboardsG.innerHTML = s;
+    var b = '';
+    S.root.document.artboards.forEach(function (ab, i) {
+      var r = ab.rect, w = r.x1 - r.x0, h = r.y1 - r.y0;
+      b += '<rect class="artboard-border" x="' + r.x0 + '" y="' + r.y0 + '" width="' + w + '" height="' + h + '"/>' +
+        '<text class="artboard-label" x="' + r.x0 + '" y="' + (r.y0 - px(6)) + '" font-size="' + px(11) + '">' + (i + 1) + ' - ' + esc(ab.name || 'Artboard') + '</text>';
+      if (S.grid) b += '<rect x="' + r.x0 + '" y="' + r.y0 + '" width="' + w + '" height="' + h + '" fill="url(#gridPat)" pointer-events="none"/>';
+    });
+    gridG.innerHTML = b;
+  }
+
+  function renderContent() {
+    var r = VC.Render.layers(S.root, { ids: true, prefix: 'ed' });
+    contentG.innerHTML = '<defs>' + r.defs + '</defs>' + r.body;
+    // generous hit areas for thin or unfilled paths
+    $$('#content g[data-id] > path').forEach(function (p) {
+      var f = p.getAttribute('fill'), s = p.getAttribute('stroke');
+      if ((f === 'none' || !f) && p.parentNode.getAttribute('data-id')) {
+        var hit = p.cloneNode(false);
+        hit.setAttribute('fill', 'none'); hit.setAttribute('stroke', 'transparent'); hit.setAttribute('stroke-width', String(px(8)));
+        hit.removeAttribute('marker-start'); hit.removeAttribute('marker-end'); hit.removeAttribute('stroke-dasharray');
+        hit.setAttribute('class', 'hit');
+        p.parentNode.appendChild(hit);
+      }
+    });
+    canvas.classList.toggle('outline', S.outline);
+  }
+
+  function elOf(id) { return contentG.querySelector('[data-id="' + id + '"]'); }
+  function boundsOf(ids) {
+    var b = null;
+    ids.forEach(function (id) {
+      var el = elOf(id); if (!el) return;
+      try {
+        var bb = el.getBBox();
+        if (bb.width || bb.height) b = G.union(b, { x: bb.x, y: bb.y, w: bb.width, h: bb.height });
+      } catch (e) { /* not rendered */ }
+    });
+    return b;
+  }
+
+  function drawOverlay() {
+    var o = '';
+    var hs = px(7), z = S.view.z;
+    if (S.hover && S.sel.indexOf(S.hover) < 0 && (S.tool === 'select' || S.tool === 'direct')) {
+      var hn = nodeOf(S.hover);
+      if (hn && hn.kind.type === 'path') o += '<path class="ov-hover" d="' + G.pathD(hn.kind.path) + '"/>';
+      else { var hb = boundsOf([S.hover]); if (hb) o += '<rect class="ov-hover" x="' + hb.x + '" y="' + hb.y + '" width="' + hb.w + '" height="' + hb.h + '"/>'; }
+    }
+    var M = S.drag && S.drag.M ? S.drag.M : null;
+    if (S.tool === 'direct') {
+      S.sel.forEach(function (id) {
+        var n = nodeOf(id); if (!n) return;
+        if (n.kind.type !== 'path') {
+          var bb = boundsOf([id]); if (bb) o += '<rect class="ov-bbox" x="' + bb.x + '" y="' + bb.y + '" width="' + bb.w + '" height="' + bb.h + '"/>';
+          return;
+        }
+        o += '<path class="ov-outline" d="' + G.pathD(n.kind.path) + '"' + (M ? ' transform="' + A.toSvg(M) + '"' : '') + '/>';
+        n.kind.path.subpaths.forEach(function (sp, si) {
+          sp.anchors.forEach(function (a, ai) {
+            var selA = isAnchorSel(id, si, ai);
+            if (selA) {
+              ['in', 'out'].forEach(function (k) {
+                if (!a[k]) return;
+                o += '<line class="ov-ctrl-line" x1="' + a.p[0] + '" y1="' + a.p[1] + '" x2="' + a[k][0] + '" y2="' + a[k][1] + '"/>' +
+                  '<circle class="ov-ctrl" data-h="c:' + id + ':' + si + ':' + ai + ':' + k + '" cx="' + a[k][0] + '" cy="' + a[k][1] + '" r="' + px(3.5) + '"/>';
+              });
+            }
+            o += '<rect class="ov-anchor' + (selA ? ' sel' : '') + '" data-h="a:' + id + ':' + si + ':' + ai + '" x="' + (a.p[0] - px(3.5)) + '" y="' + (a.p[1] - px(3.5)) +
+              '" width="' + px(7) + '" height="' + px(7) + '"/>';
+          });
+        });
+      });
+    } else if (S.sel.length && (S.tool === 'select' || S.tool === 'eyedropper' || isDrawingTool(S.tool))) {
+      var b = boundsOf(S.sel);
+      if (b) {
+        S.sel.forEach(function (id) {
+          var n = nodeOf(id);
+          if (n && n.kind.type === 'path' && S.sel.length < 60) o += '<path class="ov-outline" d="' + G.pathD(n.kind.path) + '"' + (M ? ' transform="' + A.toSvg(M) + '"' : '') + '/>';
+        });
+        var corners = [[b.x, b.y], [b.x + b.w, b.y], [b.x + b.w, b.y + b.h], [b.x, b.y + b.h]];
+        if (M) corners = corners.map(function (p) { return A.apply(M, p); });
+        o += '<polygon class="ov-bbox" points="' + corners.map(function (p) { return p[0] + ',' + p[1]; }).join(' ') + '"/>';
+        if (S.tool === 'select' && !M) {
+          var mids = handlePoints(b);
+          Object.keys(mids).forEach(function (k) {
+            var p = mids[k];
+            o += '<rect class="ov-handle" data-h="s:' + k + '" x="' + (p[0] - hs / 2) + '" y="' + (p[1] - hs / 2) + '" width="' + hs + '" height="' + hs + '" style="cursor:' + k + '-resize"/>';
+          });
+          var rp = [b.x + b.w / 2, b.y - px(22)];
+          o += '<line class="ov-ctrl-line" x1="' + rp[0] + '" y1="' + rp[1] + '" x2="' + rp[0] + '" y2="' + b.y + '"/>' +
+            '<circle class="ov-rot" data-h="r" cx="' + rp[0] + '" cy="' + rp[1] + '" r="' + px(5) + '"/>';
+        }
+      }
+    }
+    // drawing previews
+    if (S.drag && S.drag.preview) o += S.drag.preview;
+    if (S.pen && S.penPreview) o += S.penPreview;
+    overlayG.innerHTML = o;
+    updateStatus();
+  }
+
+  function handlePoints(b) {
+    return {
+      nw: [b.x, b.y], n: [b.x + b.w / 2, b.y], ne: [b.x + b.w, b.y], e: [b.x + b.w, b.y + b.h / 2],
+      se: [b.x + b.w, b.y + b.h], s: [b.x + b.w / 2, b.y + b.h], sw: [b.x, b.y + b.h], w: [b.x, b.y + b.h / 2]
+    };
+  }
+  function isAnchorSel(id, si, ai) {
+    for (var i = 0; i < S.anchors.length; i++) { var a = S.anchors[i]; if (a.id === id && a.si === si && a.ai === ai) return true; }
+    return false;
+  }
+
+  function updateStatus() {
+    var names = { select: '選択', direct: 'ダイレクト選択', pen: 'ペン', pencil: '鉛筆', line: '直線', rect: '長方形', ellipse: '楕円形',
+      polygon: '多角形', star: 'スター', text: '文字', eyedropper: 'スポイト', hand: '手のひら', zoom: 'ズーム' };
+    $('#statusTool').textContent = 'ツール: ' + (names[S.tool] || S.tool) + (S.isolate ? '  ・ グループ編集モード (Esc で終了)' : '');
+    $('#statusSel').textContent = S.sel.length ? S.sel.length + ' 個選択' + (S.anchors.length ? ' / アンカー ' + S.anchors.length : '') : '';
+    var cb = $('#contextBar');
+    cb.classList.toggle('show', S.sel.length > 0 && !S.drag && (S.tool === 'select' || S.tool === 'direct'));
+  }
+
+  function setDirty(d) {
+    S.dirty = d;
+    var base = S.fileName.replace(/\.vectorcraft$/i, '');
+    $('#docTitle').textContent = base + (d ? ' •' : '');
+    document.title = (d ? '• ' : '') + base + ' — VectorCraft Web';
+  }
+
+  /** After any document change. */
+  function changed(keepDirty) {
+    S.sel = S.sel.filter(function (id) { return !!find(id); });
+    S.anchors = S.anchors.filter(function (a) { var n = nodeOf(a.id); return n && n.kind.type === 'path' && n.kind.path.subpaths[a.si] && n.kind.path.subpaths[a.si].anchors[a.ai]; });
+    renderArtboards();
+    renderContent();
+    drawOverlay();
+    renderLayersPanel();
+    renderProps();
+    if (!keepDirty) { setDirty(true); scheduleDraft(); }
+  }
+  function selectionChanged() {
+    if (S.sel.length) { var f = find(S.sel[S.sel.length - 1]); if (f) S.activeLayerId = f.layer.id; }
+    drawOverlay(); renderLayersPanel(); renderProps(); syncWells();
+  }
+
+  /* ================================================================ draft (crash recovery) */
+  function scheduleDraft() {
+    clearTimeout(scheduleDraft._t);
+    scheduleDraft._t = setTimeout(function () {
+      try { localStorage.setItem('vcweb.draft', JSON.stringify({ fileId: S.fileId, fileName: S.fileName, root: S.root, t: Date.now() })); } catch (e) { /* too large */ }
+    }, 800);
+  }
+  function clearDraft() { try { localStorage.removeItem('vcweb.draft'); } catch (e) { } }
+
+  /* ================================================================ selection picking */
+  function targetFromLeaf(leafId) {
+    if (leafId == null) return null;
+    var chain = D.ancestors(S.root, leafId).concat([leafId]);
+    if (S.isolate != null) {
+      var i = chain.indexOf(S.isolate);
+      if (i >= 0 && i < chain.length - 1) return chain[i + 1];
+      S.isolate = null;
+    }
+    return chain.length > 1 ? chain[1] : chain[0];
+  }
+  function leafFromEvent(e) {
+    var t = e.target;
+    if (!t || !t.closest) return null;
+    if (!contentG.contains(t)) return null;
+    var el = t.closest('[data-id]');
+    if (!el) return null;
+    var id = +el.getAttribute('data-id');
+    var n = nodeOf(id);
+    if (!n || n.kind.type === 'layer') return null;
+    if (D.isEffectivelyLocked(S.root, id)) return null;
+    return id;
+  }
+  function selectableTops() {
+    var out = [];
+    var lists = S.isolate != null && nodeOf(S.isolate) ? [D.children(nodeOf(S.isolate))] :
+      layers().filter(function (l) { return l.visible !== false && !l.locked; }).map(function (l) { return D.children(l); });
+    lists.forEach(function (list) {
+      (list || []).forEach(function (n) { if (n.visible !== false && !n.locked) out.push(n.id); });
+    });
+    return out;
+  }
+
+  /* ================================================================ tools */
+  function isDrawingTool(t) { return ['pen', 'pencil', 'line', 'rect', 'ellipse', 'polygon', 'star', 'text'].indexOf(t) >= 0; }
+  function setTool(t) {
+    if (S.pen && t !== 'pen') finishPen();
+    commitTextEdit();
+    S.tool = t;
+    $$('#toolbar [data-tool]').forEach(function (b) { b.classList.toggle('active', b.getAttribute('data-tool') === t); });
+    canvas.setAttribute('class', ({ pen: 'cursor-pen', pencil: 'cursor-cross', line: 'cursor-cross', rect: 'cursor-cross', ellipse: 'cursor-cross',
+      polygon: 'cursor-cross', star: 'cursor-cross', text: 'cursor-text', hand: 'cursor-hand', zoom: 'cursor-zoom', eyedropper: 'cursor-eyedropper' })[t] || '');
+    canvas.classList.toggle('outline', S.outline);
+    if (t !== 'direct') S.anchors = [];
+    if (t === 'direct') {
+      // show anchors of the selected paths
+      var leaves = [];
+      S.sel.forEach(function (id) { var n = nodeOf(id); if (!n) return; if (n.kind.type === 'path') leaves.push(id); else D.walk(D.children(n) || [], function (c) { if (c.kind.type === 'path') leaves.push(c.id); }); });
+      if (leaves.length && leaves.length < 50) S.sel = leaves;
+    } else if (t === 'select' && S.sel.length) {
+      var tops = []; S.sel.forEach(function (id) { var tt = targetFromLeaf(id); if (tops.indexOf(tt) < 0) tops.push(tt); }); S.sel = tops;
+    }
+    selectionChanged();
+  }
+
+  function newNode(kind, appearance, name) {
+    var n = { id: D.newId(S.root) };
+    if (name) n.name = name;
+    if (appearance) n.appearance = appearance;
+    n.kind = kind;
+    return n;
+  }
+  function insertNode(n) {
+    var parent = S.isolate != null && nodeOf(S.isolate) ? nodeOf(S.isolate) : activeLayer();
+    if (parent.visible === false || parent.locked) { parent.visible = true; parent.locked = false; }
+    D.children(parent).push(n);
+    return n;
+  }
+  function defaultAppearance(forLine) {
+    var fill = forLine ? VC.Paint.none() : VC.clone(S.defFill);
+    var stroke = VC.clone(S.defStroke);
+    if (forLine && stroke.type === 'none') stroke = VC.Paint.solid('#000000');
+    return VC.Appearance.make(fill, stroke, S.defWidth);
+  }
+
+  /* ----- pointer dispatch */
+  var spaceDown = false;
+  canvas.addEventListener('pointerdown', function (e) {
+    if (e.button === 1 || (e.button === 0 && spaceDown) || (S.tool === 'hand' && e.button === 0)) { startPan(e); return; }
+    if (e.button !== 0) return;
+    closeMenus();
+    var p = toDoc(e);
+    var h = e.target.getAttribute && e.target.getAttribute('data-h');
+    var handlers = { select: selectDown, direct: directDown, pen: penDown, pencil: pencilDown, line: shapeDown, rect: shapeDown, ellipse: shapeDown,
+      polygon: shapeDown, star: shapeDown, text: textDown, eyedropper: eyedropperDown, zoom: zoomDown };
+    if (S.textEdit && !(S.tool === 'text')) commitTextEdit();
+    var fn = handlers[S.tool];
+    if (fn) {
+      fn(e, p, h);
+      if (S.drag) { canvas.setPointerCapture(e.pointerId); }
+    }
+  });
+  canvas.addEventListener('pointermove', function (e) {
+    var p = toDoc(e);
+    $('#statusPos').textContent = 'X: ' + VC.round(p[0], 1) + '  Y: ' + VC.round(p[1], 1);
+    if (S.drag && S.drag.move) { S.drag.move(e, p); return; }
+    // hover feedback
+    if (S.tool === 'select' || S.tool === 'direct') {
+      var leaf = leafFromEvent(e);
+      var hv = leaf == null ? null : (S.tool === 'select' ? targetFromLeaf(leaf) : leaf);
+      if (hv !== S.hover) { S.hover = hv; drawOverlay(); }
+    } else if (S.tool === 'pen' && S.pen) {
+      penPreview(p); drawOverlay();
+    }
+  });
+  function endDrag(e) {
+    if (!S.drag) return;
+    var d = S.drag; S.drag = null;
+    try { canvas.releasePointerCapture(e.pointerId); } catch (x) { }
+    if (d.up) d.up(e, toDoc(e));
+    drawOverlay();
+  }
+  canvas.addEventListener('pointerup', endDrag);
+  canvas.addEventListener('pointercancel', endDrag);
+  canvas.addEventListener('pointerleave', function () { if (S.hover) { S.hover = null; drawOverlay(); } });
+  canvas.addEventListener('dblclick', function (e) {
+    var leaf = leafFromEvent(e);
+    if (S.tool === 'select') {
+      if (leaf == null) { if (S.isolate != null) { S.isolate = null; S.sel = []; selectionChanged(); } return; }
+      var n = nodeOf(leaf);
+      if (n && n.kind.type === 'text' && targetFromLeaf(leaf) === leaf) { startTextEdit(leaf); return; }
+      var top = targetFromLeaf(leaf), tn = nodeOf(top);
+      if (tn && D.isContainer(tn) && tn.kind.type !== 'layer') {
+        S.isolate = top; S.sel = [targetFromLeaf(leaf)]; selectionChanged(); toast('グループ編集モード — Esc で終了');
+      }
+    } else if (S.tool === 'direct' && leaf != null) {
+      insertAnchorAt(leaf, toDoc(e));
+    }
+  });
+  canvas.addEventListener('wheel', function (e) {
+    e.preventDefault();
+    if (e.ctrlKey || e.metaKey) {
+      var r = canvas.getBoundingClientRect();
+      zoomAt(S.view.z * Math.pow(1.0015, -e.deltaY), e.clientX - r.left, e.clientY - r.top);
+    } else {
+      S.view.x -= e.shiftKey ? e.deltaY : e.deltaX; S.view.y -= e.shiftKey ? 0 : e.deltaY; applyView();
+    }
+  }, { passive: false });
+
+  function startPan(e) {
+    var sx = e.clientX, sy = e.clientY, vx = S.view.x, vy = S.view.y;
+    canvas.classList.add('dragging');
+    S.drag = {
+      move: function (ev) { S.view.x = vx + ev.clientX - sx; S.view.y = vy + ev.clientY - sy; applyView(); },
+      up: function () { canvas.classList.remove('dragging'); }
+    };
+    canvas.setPointerCapture(e.pointerId);
+  }
+
+  function zoomAt(z, sx, sy) {
+    z = VC.clamp(z, 0.02, 64);
+    var dx = (sx - S.view.x) / S.view.z, dy = (sy - S.view.y) / S.view.z;
+    S.view.z = z; S.view.x = sx - dx * z; S.view.y = sy - dy * z;
+    renderArtboards(); applyView();
+    $$('#content .hit').forEach(function (h) { h.setAttribute('stroke-width', String(px(8))); });
+  }
+  function zoomDown(e) {
+    var r = canvas.getBoundingClientRect();
+    zoomAt(S.view.z * (e.altKey ? 1 / 1.5 : 1.5), e.clientX - r.left, e.clientY - r.top);
+  }
+  function zoomFit(all) {
+    var ab = S.root.document.artboards[S.artboard] || S.root.document.artboards[0];
+    var r = ab.rect;
+    if (all === true) {
+      r = { x0: Infinity, y0: Infinity, x1: -Infinity, y1: -Infinity };
+      S.root.document.artboards.forEach(function (a) {
+        r.x0 = Math.min(r.x0, a.rect.x0); r.y0 = Math.min(r.y0, a.rect.y0); r.x1 = Math.max(r.x1, a.rect.x1); r.y1 = Math.max(r.y1, a.rect.y1);
+      });
+    }
+    var w = r.x1 - r.x0, h = r.y1 - r.y0;
+    var cw = canvas.clientWidth, ch = canvas.clientHeight;
+    var z = Math.min((cw - 80) / w, (ch - 80) / h);
+    S.view.z = VC.clamp(z, 0.02, 64);
+    S.view.x = (cw - w * S.view.z) / 2 - r.x0 * S.view.z;
+    S.view.y = (ch - h * S.view.z) / 2 - r.y0 * S.view.z;
+    renderArtboards(); applyView();
+    $$('#content .hit').forEach(function (h) { h.setAttribute('stroke-width', String(px(8))); });
+  }
+
+  /* ----- Select tool */
+  function selectDown(e, p, h) {
+    if (h && h.indexOf('s:') === 0) return startScale(e, p, h.slice(2));
+    if (h === 'r') return startRotate(e, p);
+    var leaf = leafFromEvent(e);
+    if (leaf == null) {
+      if (!e.shiftKey) { S.sel = []; selectionChanged(); }
+      return startMarquee(e, p, false);
+    }
+    var t = targetFromLeaf(leaf);
+    if (e.shiftKey) {
+      var i = S.sel.indexOf(t);
+      if (i >= 0) { S.sel.splice(i, 1); selectionChanged(); return; }
+      S.sel.push(t);
+    } else if (S.sel.indexOf(t) < 0) S.sel = [t];
+    selectionChanged();
+    startMove(e, p, S.sel.slice());
+  }
+
+  function previewTransform(ids, M) {
+    ids.forEach(function (id) { var el = elOf(id); if (el) { if (M) el.setAttribute('transform', A.toSvg(M)); else el.removeAttribute('transform'); } });
+  }
+
+  function startMove(e, p0, ids) {
+    var moved = false;
+    S.drag = {
+      ids: ids,
+      move: function (ev, p) {
+        var dx = p[0] - p0[0], dy = p[1] - p0[1];
+        if (!moved && Math.hypot(dx, dy) * S.view.z < 3) return;
+        moved = true;
+        if (ev.shiftKey) {
+          var ang = Math.round(Math.atan2(dy, dx) / (Math.PI / 4)) * (Math.PI / 4), len = Math.hypot(dx, dy);
+          dx = Math.cos(ang) * len; dy = Math.sin(ang) * len;
+        }
+        if (S.snap) { dx = Math.round(dx / S.gridSize) * S.gridSize; dy = Math.round(dy / S.gridSize) * S.gridSize; }
+        S.drag.M = A.translate(dx, dy); S.drag.copy = ev.altKey;
+        previewTransform(ids, S.drag.M); drawOverlay();
+      },
+      up: function () {
+        if (!moved || !S.drag && !this.M) { if (!moved) return; }
+        var M = this.M; if (!M) return;
+        previewTransform(ids, null);
+        pushUndo();
+        if (this.copy) S.sel = duplicateNodes(ids, M);
+        else ids.forEach(function (id) { var n = nodeOf(id); if (n) VC.Xform.node(n, M); });
+        changed();
+      }
+    };
+  }
+
+  function startScale(e, p0, handle) {
+    var b = boundsOf(S.sel); if (!b) return;
+    var ids = S.sel.slice(), hp = handlePoints(b)[handle];
+    var opp = { nw: 'se', n: 's', ne: 'sw', e: 'w', se: 'nw', s: 'n', sw: 'ne', w: 'e' }[handle];
+    S.drag = {
+      move: function (ev, p) {
+        p = snapPt(p);
+        var anchor = ev.altKey ? [b.x + b.w / 2, b.y + b.h / 2] : handlePoints(b)[opp];
+        var sx = 1, sy = 1;
+        if (handle !== 'n' && handle !== 's') sx = Math.abs(hp[0] - anchor[0]) > 1e-9 ? (p[0] - anchor[0]) / (hp[0] - anchor[0]) : 1;
+        if (handle !== 'e' && handle !== 'w') sy = Math.abs(hp[1] - anchor[1]) > 1e-9 ? (p[1] - anchor[1]) / (hp[1] - anchor[1]) : 1;
+        if (ev.shiftKey) {
+          if (handle === 'n' || handle === 's') sx = Math.abs(sy) * Math.sign(sx || 1);
+          else if (handle === 'e' || handle === 'w') sy = Math.abs(sx) * Math.sign(sy || 1);
+          else { var s = Math.max(Math.abs(sx), Math.abs(sy)); sx = s * Math.sign(sx || 1); sy = s * Math.sign(sy || 1); }
+        }
+        if (Math.abs(sx) < 1e-3) sx = 1e-3; if (Math.abs(sy) < 1e-3) sy = 1e-3;
+        this.M = A.scaleAt(sx, sy, anchor[0], anchor[1]);
+        previewTransform(ids, this.M); drawOverlay();
+      },
+      up: function () {
+        if (!this.M) return;
+        previewTransform(ids, null);
+        pushUndo();
+        var M = this.M;
+        ids.forEach(function (id) { var n = nodeOf(id); if (n) VC.Xform.node(n, M, { scaleStrokes: S.scaleStrokes }); });
+        changed();
+      }
+    };
+  }
+
+  function startRotate(e, p0) {
+    var b = boundsOf(S.sel); if (!b) return;
+    var ids = S.sel.slice(), c = [b.x + b.w / 2, b.y + b.h / 2];
+    var a0 = Math.atan2(p0[1] - c[1], p0[0] - c[0]);
+    S.drag = {
+      move: function (ev, p) {
+        var deg = (Math.atan2(p[1] - c[1], p[0] - c[0]) - a0) * 180 / Math.PI;
+        if (ev.shiftKey) deg = Math.round(deg / 15) * 15;
+        this.M = A.rotateAt(deg, c[0], c[1]);
+        $('#statusPos').textContent = '回転: ' + VC.round(-deg, 1) + '°';
+        previewTransform(ids, this.M); drawOverlay();
+      },
+      up: function () {
+        if (!this.M) return;
+        previewTransform(ids, null);
+        pushUndo();
+        var M = this.M;
+        ids.forEach(function (id) { var n = nodeOf(id); if (n) VC.Xform.node(n, M); });
+        changed();
+      }
+    };
+  }
+
+  function startMarquee(e, p0, direct) {
+    var base = S.sel.slice(), baseA = S.anchors.slice();
+    S.drag = {
+      move: function (ev, p) {
+        var r = { x: Math.min(p0[0], p[0]), y: Math.min(p0[1], p[1]), w: Math.abs(p[0] - p0[0]), h: Math.abs(p[1] - p0[1]) };
+        this.r = r;
+        S.drag.preview = '<rect class="ov-marquee" x="' + r.x + '" y="' + r.y + '" width="' + r.w + '" height="' + r.h + '"/>';
+        drawOverlay();
+      },
+      up: function () {
+        var r = this.r; if (!r || (r.w * S.view.z < 2 && r.h * S.view.z < 2)) return;
+        if (direct) {
+          var sel = base.slice(), an = baseA.slice();
+          var lists = layers().filter(function (l) { return l.visible !== false && !l.locked; });
+          D.walk(lists, function (n) {
+            if (n.visible === false || n.locked) return false;
+            if (n.kind.type !== 'path') return;
+            n.kind.path.subpaths.forEach(function (sp, si) {
+              sp.anchors.forEach(function (a, ai) {
+                if (a.p[0] >= r.x && a.p[0] <= r.x + r.w && a.p[1] >= r.y && a.p[1] <= r.y + r.h) {
+                  if (!isAnchorSelIn(an, n.id, si, ai)) an.push({ id: n.id, si: si, ai: ai });
+                  if (sel.indexOf(n.id) < 0) sel.push(n.id);
+                }
+              });
+            });
+          });
+          S.sel = sel; S.anchors = an;
+        } else {
+          var sel2 = base.slice();
+          selectableTops().forEach(function (id) {
+            var b = boundsOf([id]);
+            if (b && G.intersects(b, r) && sel2.indexOf(id) < 0) sel2.push(id);
+          });
+          S.sel = sel2;
+        }
+        selectionChanged();
+      }
+    };
+  }
+  function isAnchorSelIn(list, id, si, ai) { return list.some(function (a) { return a.id === id && a.si === si && a.ai === ai; }); }
+
+  function duplicateNodes(ids, M) {
+    var out = [];
+    // keep stacking order: insert each copy right above its original
+    ids.slice().forEach(function (id) {
+      var f = find(id); if (!f) return;
+      var c = D.reassignIds(S.root, VC.clone(f.node));
+      if (M) VC.Xform.node(c, M);
+      f.list.splice(f.index + 1, 0, c);
+      out.push(c.id);
+    });
+    return out;
+  }
+
+  /* ----- Direct Selection tool */
+  function directDown(e, p, h) {
+    if (h && (h.indexOf('a:') === 0 || h.indexOf('c:') === 0)) {
+      var parts = h.split(':'), id = +parts[1], si = +parts[2], ai = +parts[3];
+      if (parts[0] === 'a') {
+        if (e.altKey) { toggleSmooth(id, si, ai); return; }
+        if (e.shiftKey) {
+          if (isAnchorSel(id, si, ai)) S.anchors = S.anchors.filter(function (a) { return !(a.id === id && a.si === si && a.ai === ai); });
+          else S.anchors.push({ id: id, si: si, ai: ai });
+        } else if (!isAnchorSel(id, si, ai)) S.anchors = [{ id: id, si: si, ai: ai }];
+        selectionChanged();
+        return startAnchorDrag(p, S.anchors.slice());
+      }
+      return startCtrlDrag(p, id, si, ai, parts[4]);
+    }
+    var leaf = leafFromEvent(e);
+    if (leaf == null) {
+      if (!e.shiftKey) { S.sel = []; S.anchors = []; selectionChanged(); }
+      return startMarquee(e, p, true);
+    }
+    if (e.shiftKey) {
+      var i = S.sel.indexOf(leaf);
+      if (i >= 0) S.sel.splice(i, 1); else S.sel.push(leaf);
+    } else if (S.sel.indexOf(leaf) < 0) { S.sel = [leaf]; S.anchors = []; }
+    selectionChanged();
+    startMove(e, p, S.sel.slice());
+  }
+
+  function startAnchorDrag(p0, anchors) {
+    var orig = {};
+    anchors.forEach(function (a) { if (!orig[a.id]) orig[a.id] = VC.clone(nodeOf(a.id).kind.path); });
+    var moved = false, undone = false;
+    S.drag = {
+      move: function (ev, p) {
+        var dx = p[0] - p0[0], dy = p[1] - p0[1];
+        if (!moved && Math.hypot(dx, dy) * S.view.z < 2) return;
+        if (!undone) { pushUndo(); undone = true; anchors.forEach(function (a) { delete nodeOf(a.id).kind.live; }); }
+        moved = true;
+        if (ev.shiftKey) { if (Math.abs(dx) > Math.abs(dy)) dy = 0; else dx = 0; }
+        if (S.snap) { var sp = snapPt([orig[anchors[0].id].subpaths[anchors[0].si].anchors[anchors[0].ai].p[0] + dx, orig[anchors[0].id].subpaths[anchors[0].si].anchors[anchors[0].ai].p[1] + dy]);
+          dx = sp[0] - orig[anchors[0].id].subpaths[anchors[0].si].anchors[anchors[0].ai].p[0]; dy = sp[1] - orig[anchors[0].id].subpaths[anchors[0].si].anchors[anchors[0].ai].p[1]; }
+        anchors.forEach(function (a) {
+          var o = orig[a.id].subpaths[a.si].anchors[a.ai], t = nodeOf(a.id).kind.path.subpaths[a.si].anchors[a.ai];
+          t.p = [o.p[0] + dx, o.p[1] + dy];
+          if (o.in) t.in = [o.in[0] + dx, o.in[1] + dy];
+          if (o.out) t.out = [o.out[0] + dx, o.out[1] + dy];
+        });
+        renderContent(); drawOverlay();
+      },
+      up: function () { if (moved) changed(); }
+    };
+  }
+
+  function startCtrlDrag(p0, id, si, ai, which) {
+    var n = nodeOf(id), started = false;
+    S.drag = {
+      move: function (ev, p) {
+        if (!started) { pushUndo(); started = true; delete n.kind.live; }
+        p = snapPt(p);
+        var a = n.kind.path.subpaths[si].anchors[ai];
+        a[which] = p;
+        var other = which === 'in' ? 'out' : 'in';
+        if (ev.altKey) delete a.kind;
+        else if (a.kind === 'Smooth' && a[other]) {
+          var len = Math.hypot(a[other][0] - a.p[0], a[other][1] - a.p[1]);
+          var vx = a.p[0] - p[0], vy = a.p[1] - p[1], vl = Math.hypot(vx, vy) || 1;
+          a[other] = [a.p[0] + vx / vl * len, a.p[1] + vy / vl * len];
+        }
+        renderContent(); drawOverlay();
+      },
+      up: function () { if (started) changed(); }
+    };
+  }
+
+  function toggleSmooth(id, si, ai) {
+    var n = nodeOf(id); pushUndo(); delete n.kind.live;
+    var sp = n.kind.path.subpaths[si], a = sp.anchors[ai], N = sp.anchors.length;
+    if (a.in || a.out) { delete a.in; delete a.out; delete a.kind; }
+    else {
+      var prev = sp.anchors[sp.closed ? (ai - 1 + N) % N : Math.max(0, ai - 1)].p, next = sp.anchors[sp.closed ? (ai + 1) % N : Math.min(N - 1, ai + 1)].p;
+      var tx = (next[0] - prev[0]) / 6, ty = (next[1] - prev[1]) / 6;
+      a.in = [a.p[0] - tx, a.p[1] - ty]; a.out = [a.p[0] + tx, a.p[1] + ty]; a.kind = 'Smooth';
+    }
+    S.anchors = [{ id: id, si: si, ai: ai }];
+    changed();
+  }
+
+  function insertAnchorAt(id, p) {
+    var n = nodeOf(id); if (!n || n.kind.type !== 'path') return;
+    var best = null;
+    n.kind.path.subpaths.forEach(function (sp, si) {
+      G.segments(sp, function (p0, c1, c2, p3, i) {
+        for (var k = 0; k <= 40; k++) {
+          var t = k / 40, q = G.cubic(p0, c1, c2, p3, t), d = Math.hypot(q[0] - p[0], q[1] - p[1]);
+          if (!best || d < best.d) best = { d: d, si: si, i: i, t: t, seg: [p0, c1, c2, p3] };
+        }
+      });
+    });
+    if (!best || best.d > px(10) || best.t <= 0.01 || best.t >= 0.99) return;
+    pushUndo(); delete n.kind.live;
+    var sp = n.kind.path.subpaths[best.si], s = best.seg, t = best.t;
+    var line = s[1] === s[0] && s[2] === s[3];
+    var a0 = sp.anchors[best.i], a1 = sp.anchors[(best.i + 1) % sp.anchors.length];
+    function L(a, b) { return [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]; }
+    var na;
+    if (line) na = { p: L(s[0], s[3]) };
+    else {
+      var p01 = L(s[0], s[1]), p12 = L(s[1], s[2]), p23 = L(s[2], s[3]), p012 = L(p01, p12), p123 = L(p12, p23), m = L(p012, p123);
+      a0.out = p01; a1.in = p23;
+      na = { p: m, in: p012, out: p123, kind: 'Smooth' };
+    }
+    sp.anchors.splice(best.i + 1, 0, na);
+    S.anchors = [{ id: id, si: best.si, ai: best.i + 1 }];
+    changed();
+  }
+
+  function deleteAnchors() {
+    pushUndo();
+    var byNode = {};
+    S.anchors.forEach(function (a) { (byNode[a.id] = byNode[a.id] || []).push(a); });
+    Object.keys(byNode).forEach(function (k) {
+      var n = nodeOf(+k); delete n.kind.live;
+      byNode[k].sort(function (a, b) { return b.si - a.si || b.ai - a.ai; }).forEach(function (a) { n.kind.path.subpaths[a.si].anchors.splice(a.ai, 1); });
+      n.kind.path.subpaths = n.kind.path.subpaths.filter(function (sp) { return sp.anchors.length >= 2; });
+      if (!n.kind.path.subpaths.length) { var f = find(n.id); f.list.splice(f.index, 1); }
+    });
+    S.anchors = [];
+    changed();
+  }
+
+  /* ----- Pen tool */
+  function penDown(e, p) {
+    p = snapPt(p);
+    var n = S.pen && nodeOf(S.pen.id);
+    if (n) {
+      var sp = n.kind.path.subpaths[0], first = sp.anchors[0];
+      if (sp.anchors.length >= 2 && Math.hypot(first.p[0] - p[0], first.p[1] - p[1]) < px(7)) {
+        pushUndo(); sp.closed = true; finishPen(); changed(); return;
+      }
+      pushUndo();
+      sp.anchors.push({ p: p });
+    } else {
+      pushUndo();
+      n = newNode({ type: 'path', path: { subpaths: [{ anchors: [{ p: p }], closed: false }] } }, defaultAppearance(false));
+      insertNode(n);
+      S.pen = { id: n.id };
+      S.sel = [n.id];
+    }
+    var a = n.kind.path.subpaths[0].anchors[n.kind.path.subpaths[0].anchors.length - 1];
+    changed();
+    S.drag = {
+      move: function (ev, q) {
+        q = snapPt(q);
+        if (Math.hypot(q[0] - p[0], q[1] - p[1]) * S.view.z < 2) return;
+        a.out = q; a.in = [2 * p[0] - q[0], 2 * p[1] - q[1]]; a.kind = 'Smooth';
+        if (n.kind.path.subpaths[0].anchors.length === 1) delete a.in;
+        renderContent(); penPreview(q); drawOverlay();
+      },
+      up: function () { renderContent(); drawOverlay(); }
+    };
+  }
+  function penPreview(p) {
+    var n = S.pen && nodeOf(S.pen.id); if (!n) { S.penPreview = ''; return; }
+    var sp = n.kind.path.subpaths[0], last = sp.anchors[sp.anchors.length - 1];
+    var c = last.out || last.p;
+    var s = '<path class="ov-preview" d="M' + last.p[0] + ' ' + last.p[1] + 'C' + c[0] + ' ' + c[1] + ' ' + p[0] + ' ' + p[1] + ' ' + p[0] + ' ' + p[1] + '"/>';
+    sp.anchors.forEach(function (a, i) {
+      s += '<rect class="ov-anchor' + (i === sp.anchors.length - 1 ? ' sel' : '') + '" x="' + (a.p[0] - px(3)) + '" y="' + (a.p[1] - px(3)) + '" width="' + px(6) + '" height="' + px(6) + '"/>';
+    });
+    if (last.out) s += '<line class="ov-ctrl-line" x1="' + last.p[0] + '" y1="' + last.p[1] + '" x2="' + last.out[0] + '" y2="' + last.out[1] + '"/>';
+    S.penPreview = s;
+  }
+  function finishPen() {
+    var n = S.pen && nodeOf(S.pen.id);
+    S.pen = null; S.penPreview = '';
+    if (n && n.kind.path.subpaths[0].anchors.length < 2) { var f = find(n.id); f.list.splice(f.index, 1); S.sel = []; }
+    changed();
+  }
+
+  /* ----- Pencil tool */
+  function pencilDown(e, p0) {
+    var pts = [p0];
+    S.drag = {
+      move: function (ev, p) {
+        var l = pts[pts.length - 1];
+        if (Math.hypot(p[0] - l[0], p[1] - l[1]) * S.view.z < 2) return;
+        pts.push(p);
+        S.drag.preview = '<polyline class="ov-preview" points="' + pts.map(function (q) { return q[0] + ',' + q[1]; }).join(' ') + '"/>';
+        drawOverlay();
+      },
+      up: function () {
+        if (pts.length < 2) return;
+        var simp = G.simplify(pts, px(2.5));
+        var first = simp[0], last = simp[simp.length - 1];
+        var closed = simp.length > 3 && Math.hypot(first[0] - last[0], first[1] - last[1]) < px(10);
+        if (closed) simp.pop();
+        pushUndo();
+        var ap = defaultAppearance(!closed);
+        if (!closed) ap.items[0].paint = VC.Paint.none();
+        var n = newNode({ type: 'path', path: { subpaths: [{ anchors: G.smoothAnchors(simp, closed), closed: closed }] } }, ap);
+        insertNode(n);
+        S.sel = [n.id];
+        changed();
+      }
+    };
+  }
+
+  /* ----- shape tools */
+  function shapeDown(e, p0) {
+    p0 = snapPt(p0);
+    var tool = S.tool;
+    S.drag = {
+      move: function (ev, p) {
+        p = snapPt(p);
+        this.geo = shapeGeometry(tool, p0, p, ev.shiftKey, ev.altKey);
+        S.drag.preview = '<path class="ov-preview" d="' + G.pathD(this.geo.path) + '"/>';
+        drawOverlay();
+      },
+      up: function (ev, p) {
+        var geo = this.geo;
+        if (!geo || geo.tiny) {
+          // a click: make a default-sized shape at the point
+          var size = tool === 'line' ? 100 : 100;
+          geo = shapeGeometry(tool, p0, [p0[0] + size, p0[1] + (tool === 'line' ? 0 : size)], false, false);
+        }
+        pushUndo();
+        var n = newNode({ type: 'path', path: geo.path }, defaultAppearance(tool === 'line'));
+        if (geo.live) n.kind.live = geo.live;
+        insertNode(n);
+        S.sel = [n.id];
+        changed();
+      }
+    };
+  }
+  function shapeGeometry(tool, p0, p, shift, alt) {
+    var dx = p[0] - p0[0], dy = p[1] - p0[1];
+    var tiny = Math.abs(dx) * S.view.z < 3 && Math.abs(dy) * S.view.z < 3;
+    if (tool === 'line') {
+      if (shift) { var ang = Math.round(Math.atan2(dy, dx) / (Math.PI / 4)) * (Math.PI / 4), len = Math.hypot(dx, dy); dx = Math.cos(ang) * len; dy = Math.sin(ang) * len; }
+      var s = alt ? [p0[0] - dx, p0[1] - dy] : p0;
+      return { tiny: tiny, path: { subpaths: [{ anchors: [{ p: s }, { p: [p0[0] + dx, p0[1] + dy] }], closed: false }] } };
+    }
+    if (tool === 'polygon' || tool === 'star') {
+      var r = Math.hypot(dx, dy), rot = shift ? 0 : Math.atan2(dy, dx) + Math.PI / 2;
+      return { tiny: tiny, path: tool === 'polygon' ? G.polygon(p0[0], p0[1], r, S.polySides, rot) : G.star(p0[0], p0[1], r, r * S.starRatio, S.starPoints, rot) };
+    }
+    if (shift) { var m = Math.max(Math.abs(dx), Math.abs(dy)); dx = m * (dx < 0 ? -1 : 1); dy = m * (dy < 0 ? -1 : 1); }
+    var x = alt ? p0[0] - Math.abs(dx) : Math.min(p0[0], p0[0] + dx), y = alt ? p0[1] - Math.abs(dy) : Math.min(p0[1], p0[1] + dy);
+    var w = alt ? 2 * Math.abs(dx) : Math.abs(dx), h = alt ? 2 * Math.abs(dy) : Math.abs(dy);
+    if (tool === 'rect') {
+      var rr = S.rectRadius;
+      return { tiny: tiny, path: G.rect(x, y, w, h, rr),
+        live: { shape: 'rectangle', w: w, h: h, radii: [rr, rr, rr, rr], xf: [1, 0, 0, 1, x, y] } };
+    }
+    return { tiny: tiny, path: G.ellipse(x + w / 2, y + h / 2, w / 2, h / 2),
+      live: { shape: 'ellipse', w: w, h: h, pie: [0, 360], xf: [1, 0, 0, 1, x, y] } };
+  }
+
+  /* ----- Text tool */
+  var ta = $('#textEditor');
+  function textDown(e, p) {
+    e.preventDefault(); // keep the focus in the text box that opens below
+    var leaf = leafFromEvent(e);
+    if (S.textEdit) { commitTextEdit(); return; }
+    var n = leaf != null && nodeOf(leaf);
+    if (n && n.kind.type === 'text') { startTextEdit(leaf); return; }
+    S.textEdit = { id: null, p: snapPt(p) };
+    ta.value = '';
+    showTextEditor();
+  }
+  function startTextEdit(id) {
+    var n = nodeOf(id);
+    S.textEdit = { id: id };
+    ta.value = (n.kind.runs || []).map(function (r) { return r.text; }).join('');
+    showTextEditor();
+  }
+  function showTextEditor() {
+    ta.style.display = 'block';
+    positionTextEditor();
+    ta.focus(); ta.select();
+    setTimeout(function () { if (S.textEdit && document.activeElement !== ta) { ta.focus(); ta.select(); } }, 0);
+  }
+  function positionTextEditor() {
+    if (!S.textEdit) return;
+    var te = S.textEdit, p, size;
+    if (te.id != null) {
+      var n = nodeOf(te.id); if (!n) return;
+      var xf = n.kind.xf || A.I(); size = ((n.kind.runs[0] || {}).style || {}).size || 24;
+      p = [xf[4], xf[5] - size];
+    } else { size = S.textSize || 24; p = [te.p[0], te.p[1] - size]; }
+    var s = toScreen(p);
+    ta.style.left = s[0] + 'px'; ta.style.top = s[1] + 'px';
+    ta.style.fontSize = Math.max(10, Math.min(64, size * S.view.z)) + 'px';
+  }
+  function commitTextEdit() {
+    var te = S.textEdit; if (!te) return;
+    S.textEdit = null;
+    ta.style.display = 'none';
+    var text = ta.value;
+    if (te.id != null) {
+      var n = nodeOf(te.id); if (!n) return;
+      var cur = (n.kind.runs || []).map(function (r) { return r.text; }).join('');
+      if (cur === text) return;
+      pushUndo();
+      if (!text.trim()) { var f = find(te.id); f.list.splice(f.index, 1); }
+      else {
+        var st = (n.kind.runs[0] || {}).style || textStyleDefault();
+        n.kind.runs = [{ text: text, style: st }];
+      }
+      changed(); return;
+    }
+    if (!text.trim()) return;
+    pushUndo();
+    var node = newNode({ type: 'text', kind: { kind: 'point' }, xf: [1, 0, 0, 1, te.p[0], te.p[1]],
+      runs: [{ text: text, style: textStyleDefault() }],
+      para: { justify: 'Left', left_indent: 0, right_indent: 0, first_line_indent: 0, space_before: 0, space_after: 0, hyphenate: false } });
+    insertNode(node);
+    S.sel = [node.id];
+    changed();
+    setTool('select');
+  }
+  function textStyleDefault() {
+    // new text takes the current fill, except the default white (which would vanish on a white artboard)
+    var fill = S.defFill && S.defFill.type === 'solid' && VC.Color.css(S.defFill.color) !== '#ffffff' ? VC.clone(S.defFill) : VC.Paint.solid('#000000');
+    return { font_family: S.textFont || 'Source Sans 3', font_style: 'Regular', size: S.textSize || 24, tracking: 0, baseline_shift: 0,
+      h_scale: 100, v_scale: 100, rotation: 0, fill: fill, stroke: { type: 'none' }, stroke_width: 0, underline: false, strikethrough: false, all_caps: false };
+  }
+  ta.addEventListener('keydown', function (e) {
+    e.stopPropagation();
+    if (e.key === 'Escape' || (e.key === 'Enter' && (e.ctrlKey || e.metaKey))) { e.preventDefault(); commitTextEdit(); }
+  });
+  ta.addEventListener('blur', function () { setTimeout(commitTextEdit, 0); });
+
+  /* ----- Eyedropper */
+  function eyedropperDown(e) {
+    var leaf = leafFromEvent(e); if (leaf == null) return;
+    var src = nodeOf(leaf);
+    var ap = src.appearance;
+    if (src.kind.type === 'text') {
+      var st = (src.kind.runs[0] || {}).style || {};
+      ap = VC.Appearance.make(VC.clone(st.fill || VC.Paint.none()), VC.clone(st.stroke || VC.Paint.none()), st.stroke_width || 0);
+    }
+    if (!ap) return;
+    var f = (ap.items || []).filter(function (i) { return i.kind === 'fill'; })[0], s = (ap.items || []).filter(function (i) { return i.kind === 'stroke'; })[0];
+    if (f) S.defFill = VC.clone(f.paint);
+    if (s) { S.defStroke = VC.clone(s.paint); S.defWidth = s.width; }
+    var targets = paintTargets();
+    if (targets.length) {
+      pushUndo();
+      targets.forEach(function (t) {
+        if (t.id === src.id) return;
+        if (t.kind.type === 'text') { t.kind.runs.forEach(function (r) { if (f) r.style.fill = VC.clone(f.paint); }); }
+        else { var keepFx = t.appearance && t.appearance.effects; t.appearance = VC.clone(ap); if (keepFx && !t.appearance.effects) t.appearance.effects = keepFx; }
+      });
+      changed();
+    }
+    syncWells();
+    toast('アピアランスを取得しました');
+  }
+
+  /* ================================================================ commands */
+  function orderedSelection(ids) {
+    // document order (bottom → top)
+    var order = [];
+    D.walk(layers(), function (n) { if (ids.indexOf(n.id) >= 0) order.push(n.id); });
+    return order;
+  }
+  function removeNodes(ids) {
+    ids.forEach(function (id) { var f = find(id); if (f) f.list.splice(f.index, 1); });
+  }
+  function topmostPlacement(ids) {
+    var ord = orderedSelection(ids), top = find(ord[ord.length - 1]);
+    return top;
+  }
+
+  var C = {};
+  C.undo = undo; C.redo = redo;
+  C.delete = function () {
+    if (S.tool === 'direct' && S.anchors.length) { deleteAnchors(); return; }
+    if (!S.sel.length) return;
+    pushUndo(); removeNodes(S.sel); S.sel = []; changed();
+  };
+  C.copy = function () {
+    if (!S.sel.length) return;
+    var nodes = orderedSelection(S.sel).map(function (id) { return VC.clone(nodeOf(id)); });
+    S.clipboard = JSON.stringify(nodes); S.pasteCount = 0;
+    try { localStorage.setItem('vcweb.clipboard', S.clipboard); } catch (e) { }
+    toast(nodes.length + ' 個のオブジェクトをコピーしました');
+  };
+  C.cut = function () { if (!S.sel.length) return; C.copy(); C.delete(); };
+  C.paste = function () {
+    var clip = S.clipboard; try { clip = localStorage.getItem('vcweb.clipboard') || clip; } catch (e) { }
+    if (!clip) return;
+    pushUndo();
+    S.pasteCount++;
+    var off = 10 * S.pasteCount, ids = [];
+    JSON.parse(clip).forEach(function (n) {
+      D.reassignIds(S.root, n); VC.Xform.node(n, A.translate(off, off)); insertNode(n); ids.push(n.id);
+    });
+    S.sel = ids; changed();
+  };
+  C.duplicate = function () { if (!S.sel.length) return; pushUndo(); S.sel = duplicateNodes(orderedSelection(S.sel), A.translate(10, 10)); changed(); };
+  C.selectAll = function () {
+    if (S.tool === 'direct') {
+      S.sel = []; S.anchors = [];
+      D.walk(layers().filter(function (l) { return l.visible !== false && !l.locked; }), function (n) {
+        if (n.visible === false || n.locked) return false;
+        if (n.kind.type === 'path') { S.sel.push(n.id); n.kind.path.subpaths.forEach(function (sp, si) { sp.anchors.forEach(function (a, ai) { S.anchors.push({ id: n.id, si: si, ai: ai }); }); }); }
+      });
+    } else S.sel = selectableTops();
+    selectionChanged();
+  };
+  C.deselect = function () { S.sel = []; S.anchors = []; selectionChanged(); };
+
+  C.group = function () {
+    if (!S.sel.length) return;
+    var ord = orderedSelection(S.sel), top = topmostPlacement(ord);
+    pushUndo();
+    var nodes = ord.map(nodeOf);
+    var list = top.list, idx = top.index;
+    var g = newNode({ type: 'group', children: [], clip: false });
+    list.splice(idx + 1, 0, g);
+    removeNodes(ord);
+    g.kind.children = nodes;
+    S.sel = [g.id]; changed();
+  };
+  C.ungroup = function () {
+    var out = [], did = false;
+    S.sel.forEach(function (id) {
+      var f = find(id); if (!f) return;
+      var t = f.node.kind.type;
+      if (t !== 'group' && t !== 'blend' && t !== 'repeat' && t !== 'envelope') { out.push(id); return; }
+      if (!did) { pushUndo(); did = true; }
+      f = find(id);
+      var ch = D.children(f.node) || [];
+      ch.forEach(function (c) { if (c.kind) delete c.kind.clipping; if (f.node.opacity != null && f.node.opacity < 1) c.opacity = (c.opacity == null ? 1 : c.opacity) * f.node.opacity; });
+      Array.prototype.splice.apply(f.list, [f.index, 1].concat(ch));
+      ch.forEach(function (c) { out.push(c.id); });
+    });
+    if (did) { S.sel = out; if (S.isolate != null && !find(S.isolate)) S.isolate = null; changed(); }
+  };
+  C.clipMask = function () {
+    if (S.sel.length < 2) { toast('クリップするオブジェクトと、その上にクリップパスを選択してください'); return; }
+    var ord = orderedSelection(S.sel), top = find(ord[ord.length - 1]);
+    var clip = top.node;
+    if (clip.kind.type !== 'path' && clip.kind.type !== 'compound') { toast('最前面のオブジェクトはパスである必要があります'); return; }
+    pushUndo();
+    var nodes = ord.map(nodeOf);
+    var g = newNode({ type: 'group', children: [], clip: true });
+    top.list.splice(top.index + 1, 0, g);
+    removeNodes(ord);
+    clip.kind.clipping = true;
+    clip.appearance = VC.Appearance.make(VC.Paint.none(), VC.Paint.none(), 0);
+    g.kind.children = [clip].concat(nodes.slice(0, -1));
+    S.sel = [g.id]; changed();
+  };
+  function makeCompound(rule, orient) {
+    var ord = orderedSelection(S.sel).filter(function (id) { var t = nodeOf(id).kind.type; return t === 'path' || t === 'compound'; });
+    if (ord.length < 2 && !(ord.length === 1 && nodeOf(ord[0]).kind.type === 'compound')) { toast('2 つ以上のパスを選択してください'); return; }
+    var top = find(ord[ord.length - 1]);
+    pushUndo();
+    var nodes = ord.map(nodeOf), paths = [];
+    nodes.forEach(function (n) {
+      if (n.kind.type === 'compound') D.walk(n.kind.children, function (c) { if (c.kind.type === 'path') paths.push(c); });
+      else paths.push(n);
+    });
+    var ap = VC.clone(nodes[nodes.length - 1].appearance || paths[paths.length - 1].appearance) || VC.Appearance.make(VC.Paint.solid('#000000'), VC.Paint.none(), 1);
+    if (orient) {
+      paths.forEach(function (p) {
+        p.kind.path.subpaths.forEach(function (sp) {
+          if (sp.anchors.length > 2 && G.signedArea(G.flatten({ subpaths: [sp] }, 6)[0]) < 0) G.reverseSubpath(sp);
+          sp.closed = true;
+        });
+      });
+    }
+    var kids = paths.map(function (p) { var c = { id: p.id, kind: p.kind }; if (p.name) c.name = p.name; return c; });
+    var cp = newNode({ type: 'compound', children: kids, rule: rule }, ap);
+    top.list.splice(top.index + 1, 0, cp);
+    removeNodes(ord);
+    S.sel = [cp.id]; changed();
+  }
+  C.compound = function () { makeCompound('EvenOdd', false); };
+  C.pfUnite = function () { makeCompound('NonZero', true); };
+  C.pfExclude = function () { makeCompound('EvenOdd', false); };
+  C.releaseCompound = function () {
+    var out = [], did = false;
+    S.sel.forEach(function (id) {
+      var f = find(id); if (!f || f.node.kind.type !== 'compound') { out.push(id); return; }
+      if (!did) { pushUndo(); did = true; } f = find(id);
+      var ap = f.node.appearance;
+      var kids = f.node.kind.children.map(function (c) { if (!c.appearance && ap) c.appearance = VC.clone(ap); return c; });
+      Array.prototype.splice.apply(f.list, [f.index, 1].concat(kids));
+      kids.forEach(function (c) { out.push(c.id); });
+    });
+    if (did) { S.sel = out; changed(); } else toast('複合パスを選択してください');
+  };
+  C.blend = function () {
+    var ord = orderedSelection(S.sel).filter(function (id) { return nodeOf(id).kind.type === 'path'; });
+    if (ord.length < 2) { toast('ブレンドするパスを 2 つ以上選択してください'); return; }
+    var top = find(ord[ord.length - 1]);
+    pushUndo();
+    var nodes = ord.map(nodeOf);
+    var b = newNode({ type: 'blend', children: [], spec: { spacing: { steps: S.blendSteps }, orientation: 'alignToPage' } });
+    top.list.splice(top.index + 1, 0, b);
+    removeNodes(ord);
+    b.kind.children = nodes;
+    S.sel = [b.id]; changed();
+    if (nodes.some(function (n, i) { return i && !sameShape(nodes[i - 1], n); })) toast('アンカー数が異なるパス同士は中間ステップが描かれません（アンカー数を揃えてください）', 4000);
+  };
+  function sameShape(a, b) {
+    var x = a.kind.path.subpaths, y = b.kind.path.subpaths;
+    return x.length === y.length && x.every(function (s, i) { return s.anchors.length === y[i].anchors.length; });
+  }
+
+  function arrange(where) {
+    if (!S.sel.length) return;
+    pushUndo();
+    var ord = orderedSelection(S.sel);
+    var list = where === 'front' || where === 'forward' ? ord.slice().reverse() : ord;
+    list.forEach(function (id) {
+      var f = find(id), L = f.list, i = f.index, n = L[i];
+      L.splice(i, 1);
+      var j = where === 'front' ? L.length : where === 'back' ? 0 : where === 'forward' ? Math.min(L.length, i + 1) : Math.max(0, i - 1);
+      L.splice(j, 0, n);
+    });
+    changed();
+  }
+  C.bringToFront = function () { arrange('front'); };
+  C.bringForward = function () { arrange('forward'); };
+  C.sendBackward = function () { arrange('backward'); };
+  C.sendToBack = function () { arrange('back'); };
+
+  function transformSel(Mfn) {
+    if (!S.sel.length) return;
+    var b = boundsOf(S.sel); if (!b) return;
+    pushUndo();
+    var M = Mfn(b.x + b.w / 2, b.y + b.h / 2);
+    S.sel.forEach(function (id) { VC.Xform.node(nodeOf(id), M); });
+    changed();
+  }
+  C.flipH = function () { transformSel(function (cx, cy) { return A.scaleAt(-1, 1, cx, cy); }); };
+  C.flipV = function () { transformSel(function (cx, cy) { return A.scaleAt(1, -1, cx, cy); }); };
+  C.rotate90 = function () { transformSel(function (cx, cy) { return A.rotateAt(90, cx, cy); }); };
+
+  C.lock = function () { if (!S.sel.length) return; pushUndo(); S.sel.forEach(function (id) { nodeOf(id).locked = true; }); S.sel = []; changed(); };
+  C.unlockAll = function () { pushUndo(); D.walk(layers(), function (n) { if (n.kind.type !== 'layer' && n.locked) delete n.locked; }); changed(); };
+  C.hide = function () { if (!S.sel.length) return; pushUndo(); S.sel.forEach(function (id) { nodeOf(id).visible = false; }); S.sel = []; changed(); };
+  C.showAll = function () { pushUndo(); D.walk(layers(), function (n) { if (n.kind.type !== 'layer' && n.visible === false) delete n.visible; }); changed(); };
+
+  C.zoomIn = function () { zoomAt(S.view.z * 1.25, canvas.clientWidth / 2, canvas.clientHeight / 2); };
+  C.zoomOut = function () { zoomAt(S.view.z / 1.25, canvas.clientWidth / 2, canvas.clientHeight / 2); };
+  C.zoomFit = function () { zoomFit(false); };
+  C.zoomFitAll = function () { zoomFit(true); };
+  C.zoom100 = function () { zoomAt(1, canvas.clientWidth / 2, canvas.clientHeight / 2); };
+  C.toggleOutline = function () { S.outline = !S.outline; canvas.classList.toggle('outline', S.outline); toast(S.outline ? 'アウトライン表示' : 'プレビュー表示'); };
+  C.toggleGrid = function () { S.grid = !S.grid; renderArtboards(); };
+  C.toggleSnap = function () { S.snap = !S.snap; toast('グリッドにスナップ: ' + (S.snap ? 'オン' : 'オフ')); };
+  C.toggleTheme = function () { document.body.classList.toggle('light'); try { localStorage.setItem('vcweb.theme', document.body.classList.contains('light') ? 'light' : 'dark'); } catch (e) { } };
+
+  C.newLayer = function () {
+    pushUndo();
+    var l = newNode({ type: 'layer', color: { Preset: layers().length % 9 }, template: false, printable: true, children: [] }, null, 'Layer ' + (layers().length + 1));
+    var cur = activeLayer(), i = layers().indexOf(cur);
+    layers().splice(i + 1, 0, l);
+    S.activeLayerId = l.id; S.expanded[l.id] = true;
+    changed();
+  };
+  C.deleteLayer = function () {
+    if (layers().length < 2) { toast('最後のレイヤーは削除できません'); return; }
+    var l = activeLayer();
+    if (D.children(l).length && !confirm('レイヤー「' + (l.name || '') + '」とその中のオブジェクトを削除しますか？')) return;
+    pushUndo();
+    layers().splice(layers().indexOf(l), 1);
+    S.activeLayerId = null; changed();
+  };
+
+  /* ----- align */
+  function align(kind) {
+    if (!S.sel.length) return;
+    var toAb = $('#alignToArtboard').checked || S.sel.length === 1;
+    var ab = S.root.document.artboards[S.artboard] || S.root.document.artboards[0];
+    var ref = toAb ? { x: ab.rect.x0, y: ab.rect.y0, w: ab.rect.x1 - ab.rect.x0, h: ab.rect.y1 - ab.rect.y0 } : boundsOf(S.sel);
+    if (!ref) return;
+    var items = S.sel.map(function (id) { return { id: id, b: boundsOf([id]) }; }).filter(function (o) { return o.b; });
+    pushUndo();
+    if (kind === 'hdist' || kind === 'vdist') {
+      if (items.length < 3) { S.undo.pop(); toast('分布には 3 つ以上のオブジェクトが必要です'); return; }
+      var hz = kind === 'hdist';
+      items.sort(function (a, b) { return hz ? a.b.x + a.b.w / 2 - (b.b.x + b.b.w / 2) : a.b.y + a.b.h / 2 - (b.b.y + b.b.h / 2); });
+      var f = items[0].b, l = items[items.length - 1].b;
+      var c0 = hz ? f.x + f.w / 2 : f.y + f.h / 2, c1 = hz ? l.x + l.w / 2 : l.y + l.h / 2;
+      items.forEach(function (o, i) {
+        var target = c0 + (c1 - c0) * i / (items.length - 1), cur = hz ? o.b.x + o.b.w / 2 : o.b.y + o.b.h / 2;
+        VC.Xform.node(nodeOf(o.id), hz ? A.translate(target - cur, 0) : A.translate(0, target - cur));
+      });
+    } else {
+      items.forEach(function (o) {
+        var b = o.b, dx = 0, dy = 0;
+        if (kind === 'left') dx = ref.x - b.x;
+        if (kind === 'hcenter') dx = ref.x + ref.w / 2 - (b.x + b.w / 2);
+        if (kind === 'right') dx = ref.x + ref.w - (b.x + b.w);
+        if (kind === 'top') dy = ref.y - b.y;
+        if (kind === 'vcenter') dy = ref.y + ref.h / 2 - (b.y + b.h / 2);
+        if (kind === 'bottom') dy = ref.y + ref.h - (b.y + b.h);
+        VC.Xform.node(nodeOf(o.id), A.translate(dx, dy));
+      });
+    }
+    changed();
+  }
+  $$('#alignBtns [data-align]').forEach(function (b) { b.addEventListener('click', function () { align(b.getAttribute('data-align')); }); });
+
+  /* ================================================================ files */
+  function serialize() {
+    var d = S.root.document;
+    d.metadata = d.metadata || {};
+    d.metadata.modified = Math.floor(Date.now() / 1000);
+    S.root.generator = S.root.generator && /VectorCraft \d/.test(S.root.generator) ? S.root.generator : 'VectorCraft Web (Apps Script)';
+    return JSON.stringify(S.root, null, 2);
+  }
+  function loadRoot(root, fileId, fileName) {
+    S.root = D.check(root);
+    S.fileId = fileId || null;
+    S.fileName = fileName || ((root.document.title || 'Untitled') + '.vectorcraft');
+    S.sel = []; S.anchors = []; S.undo = []; S.redo = []; S.isolate = null; S.pen = null; S.artboard = 0;
+    S.expanded = {}; layers().forEach(function (l) { S.expanded[l.id] = true; });
+    S.activeLayerId = layers()[layers().length - 1].id;
+    changed(true); setDirty(false);
+    zoomFit(true);
+  }
+  function confirmDiscard() { return !S.dirty || confirm('保存されていない変更があります。破棄しますか？'); }
+
+  C.new = function () {
+    if (!confirmDiscard()) return;
+    modal('<h2>新規ドキュメント</h2>' +
+      '<div class="field"><label>名前</label><input type="text" id="nd-name" value="Untitled"></div>' +
+      '<div class="field"><label>プリセット</label><select id="nd-preset" style="width:100%">' +
+      '<option value="800x600">800 × 600</option><option value="1920x1080">1920 × 1080 (Full HD)</option><option value="1080x1080">1080 × 1080 (SNS 正方形)</option>' +
+      '<option value="595.28x841.89">A4 縦 (595 × 842 pt)</option><option value="841.89x595.28">A4 横</option><option value="612x792">Letter (612 × 792 pt)</option></select></div>' +
+      '<div class="field" style="display:flex;gap:8px"><div style="flex:1"><label>幅 (pt)</label><input type="number" id="nd-w" value="800"></div>' +
+      '<div style="flex:1"><label>高さ (pt)</label><input type="number" id="nd-h" value="600"></div></div>' +
+      '<div class="actions"><button data-close>キャンセル</button><button class="primary" id="nd-ok">作成</button></div>');
+    $('#nd-preset').addEventListener('change', function () { var v = this.value.split('x'); $('#nd-w').value = v[0]; $('#nd-h').value = v[1]; });
+    $('#nd-ok').addEventListener('click', function () {
+      var w = +$('#nd-w').value || 800, h = +$('#nd-h').value || 600, name = $('#nd-name').value || 'Untitled';
+      closeModal(); clearDraft();
+      loadRoot(VC.Doc.create(w, h, name), null, name + '.vectorcraft');
+    });
+  };
+
+  C.open = function () {
+    if (!confirmDiscard()) return;
+    modal('<h2>' + esc(VC.Storage.place) + ' から開く</h2><div class="file-list" id="fl"><div class="file-item muted">読み込み中…</div></div>' +
+      '<div class="actions"><button data-close>キャンセル</button></div>');
+    VC.Storage.listDocuments().then(function (files) {
+      var fl = $('#fl'); if (!fl) return;
+      if (!files.length) { fl.innerHTML = '<div class="file-item muted">.vectorcraft ファイルがありません。「保存」で ' + esc(VC.Storage.place) + ' に保存できます。</div>'; return; }
+      fl.innerHTML = files.map(function (f) {
+        return '<div class="file-item" data-id="' + esc(f.id) + '" data-name="' + esc(f.name) + '"><span>📄 ' + esc(f.name) + '</span><span class="meta">' +
+          new Date(f.modified).toLocaleString() + ' · ' + Math.round(f.size / 1024) + ' KB</span></div>';
+      }).join('');
+      $$('.file-item[data-id]', fl).forEach(function (it) {
+        it.addEventListener('click', function () { closeModal(); openFile(it.getAttribute('data-id')); });
+      });
+    }).catch(function (e) { var fl = $('#fl'); if (fl) fl.innerHTML = '<div class="file-item">エラー: ' + esc(e.message) + '</div>'; });
+  };
+  function openFile(id) {
+    $('#saveState').textContent = '読み込み中…';
+    return VC.Storage.loadDocument(id).then(function (r) {
+      loadRoot(JSON.parse(r.content), r.info.id, r.info.name);
+      clearDraft();
+      $('#saveState').textContent = '';
+      toast('「' + r.info.name + '」を開きました');
+    }).catch(function (e) { $('#saveState').textContent = ''; alert('開けませんでした: ' + e.message); });
+  }
+
+  C.save = function () { if (!S.fileId) return C.saveAs(); doSave(S.fileId, S.fileName); };
+  C.saveAs = function () {
+    var name = prompt('ファイル名', S.fileName.replace(/\.vectorcraft$/i, ''));
+    if (!name) return;
+    doSave(null, name);
+  };
+  function doSave(id, name) {
+    if (!/\.vectorcraft$/i.test(name)) name += '.vectorcraft';
+    $('#saveState').textContent = '保存中…';
+    return VC.Storage.saveDocument(id, name, serialize()).then(function (info) {
+      S.fileId = info.id; S.fileName = info.name;
+      setDirty(false); clearDraft();
+      $('#saveState').textContent = '保存しました';
+      setTimeout(function () { if (!S.dirty) $('#saveState').textContent = ''; }, 2500);
+    }).catch(function (e) { $('#saveState').textContent = '保存に失敗'; alert('保存できませんでした: ' + e.message); });
+  }
+
+  function download(name, data, mime) {
+    var a = document.createElement('a');
+    a.href = typeof data === 'string' && data.indexOf('data:') === 0 ? data : URL.createObjectURL(new Blob([data], { type: mime }));
+    a.download = name; document.body.appendChild(a); a.click(); a.remove();
+  }
+  function baseName() { return S.fileName.replace(/\.vectorcraft$/i, ''); }
+  function abRect() {
+    var ab = S.root.document.artboards[S.artboard] || S.root.document.artboards[0];
+    return { x: ab.rect.x0, y: ab.rect.y0, w: ab.rect.x1 - ab.rect.x0, h: ab.rect.y1 - ab.rect.y0 };
+  }
+  C.downloadDoc = function () { download(S.fileName, serialize(), 'application/json'); };
+  C.exportSvg = function () { download(baseName() + '.svg', VC.Render.exportSvg(S.root, abRect()), 'image/svg+xml'); };
+  function pngDataUrl(scale) {
+    return new Promise(function (resolve, reject) {
+      var r = abRect(), svg = VC.Render.exportSvg(S.root, r);
+      var img = new Image();
+      img.onload = function () {
+        var c = document.createElement('canvas'); c.width = Math.round(r.w * scale); c.height = Math.round(r.h * scale);
+        var g = c.getContext('2d'); g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height);
+        g.drawImage(img, 0, 0, c.width, c.height);
+        resolve(c.toDataURL('image/png'));
+      };
+      img.onerror = function () { reject(new Error('PNG に変換できませんでした')); };
+      img.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
+    });
+  }
+  C.exportPng = function () { pngDataUrl(2).then(function (u) { download(baseName() + '.png', u); }).catch(function (e) { alert(e.message); }); };
+  C.exportSvgDrive = function () {
+    VC.Storage.exportSvgToDrive(baseName(), VC.Render.exportSvg(S.root, abRect())).then(function (f) { toast('Drive に保存: ' + f.name); }).catch(function (e) { alert(e.message); });
+  };
+  C.exportPngDrive = function () {
+    pngDataUrl(2).then(function (u) { return VC.Storage.exportPngToDrive(baseName(), u); }).then(function (f) { toast('Drive に保存: ' + f.name); }).catch(function (e) { alert(e.message); });
+  };
+  C.importFile = function () { $('#fileInput').value = ''; $('#fileInput').click(); };
+  $('#fileInput').addEventListener('change', function () {
+    var f = this.files[0]; if (!f) return;
+    var rd = new FileReader();
+    rd.onload = function () {
+      try {
+        if (/\.svg$/i.test(f.name) || /^\s*(<\?xml|<svg)/.test(rd.result)) { importSvg(rd.result, f.name); return; }
+        if (!confirmDiscard()) return;
+        loadRoot(JSON.parse(rd.result), null, f.name.replace(/\.json$/i, '.vectorcraft'));
+        toast('「' + f.name + '」を読み込みました（保存すると Drive に新規作成されます）', 3500);
+      } catch (e) { alert('読み込めませんでした: ' + e.message); }
+    };
+    rd.readAsText(f);
+  });
+
+  C.docSettings = function () {
+    var d = S.root.document, abs = d.artboards;
+    modal('<h2>ドキュメント設定</h2><div class="field"><label>タイトル</label><input type="text" id="ds-title" value="' + esc(d.title || '') + '"></div>' +
+      abs.map(function (ab, i) {
+        return '<div class="field" style="display:flex;gap:8px;align-items:end"><div style="flex:2"><label>アートボード ' + (i + 1) + '</label><input type="text" data-abn="' + i + '" value="' + esc(ab.name || '') + '"></div>' +
+          '<div style="flex:1"><label>幅</label><input type="number" data-abw="' + i + '" value="' + VC.round(ab.rect.x1 - ab.rect.x0, 2) + '"></div>' +
+          '<div style="flex:1"><label>高さ</label><input type="number" data-abh="' + i + '" value="' + VC.round(ab.rect.y1 - ab.rect.y0, 2) + '"></div>' +
+          '<div><label><input type="radio" name="ds-active" value="' + i + '"' + (i === S.artboard ? ' checked' : '') + '> 書き出し対象</label></div></div>';
+      }).join('') +
+      '<div class="field"><button id="ds-addab">＋ アートボードを追加</button></div>' +
+      '<div class="actions"><button data-close>キャンセル</button><button class="primary" id="ds-ok">OK</button></div>');
+    $('#ds-addab').addEventListener('click', function () {
+      pushUndo();
+      var last = abs[abs.length - 1], w = last.rect.x1 - last.rect.x0;
+      abs.push({ id: D.newId(S.root), name: 'Artboard ' + (abs.length + 1), rect: { x0: last.rect.x1 + 40, y0: last.rect.y0, x1: last.rect.x1 + 40 + w, y1: last.rect.y1 },
+        show_center_mark: false, show_cross_hairs: false });
+      closeModal(); changed(); C.docSettings();
+    });
+    $('#ds-ok').addEventListener('click', function () {
+      pushUndo();
+      d.title = $('#ds-title').value;
+      abs.forEach(function (ab, i) {
+        ab.name = $('[data-abn="' + i + '"]').value;
+        var w = +$('[data-abw="' + i + '"]').value, h = +$('[data-abh="' + i + '"]').value;
+        if (w > 0) ab.rect.x1 = ab.rect.x0 + w; if (h > 0) ab.rect.y1 = ab.rect.y0 + h;
+      });
+      var act = $('input[name=ds-active]:checked'); S.artboard = act ? +act.value : 0;
+      closeModal(); changed();
+    });
+  };
+
+  C.shortcuts = function () {
+    var rows = [['V / A', '選択 / ダイレクト選択'], ['P / N', 'ペン / 鉛筆'], ['M / L / \\', '長方形 / 楕円 / 直線'], ['Shift+M / Shift+S', '多角形 / スター'],
+      ['T / I', '文字 / スポイト'], ['H / Space+ドラッグ', '手のひら'], ['Z (Alt で縮小)', 'ズーム'], ['Ctrl+ホイール', 'ズーム'],
+      ['X / Shift+X / D', '塗り・線の切替 / 入れ替え / 初期設定'], ['/', 'アクティブな塗りまたは線を「なし」に'],
+      ['Shift+ドラッグ', '縦横比固定 / 45° 単位'], ['Alt+ドラッグ', '中心から描画 / 複製しながら移動'],
+      ['矢印キー', '1pt 移動 (Shift で 10pt)'], ['ダブルクリック', 'グループ編集 / テキスト編集 / (ダイレクト選択で) アンカー追加'],
+      ['Alt+アンカークリック', 'スムーズ ⇄ コーナー切替'], ['Enter / Esc', 'ペン描画を終了'],
+      ['Ctrl+G / Ctrl+Shift+G', 'グループ / 解除'], ['Ctrl+7 / Ctrl+8', 'クリッピングマスク / 複合パス'], ['Ctrl+Alt+B', 'ブレンド'],
+      ['Ctrl+] / Ctrl+[', '前面へ / 背面へ (Shift で最前面 / 最背面)'], ['Ctrl+Y', 'アウトライン表示'], ['Ctrl+S', '保存']];
+    modal('<h2>キーボードショートカット</h2><table class="shortcut-table">' + rows.map(function (r) { return '<tr><td><kbd>' + esc(r[0]) + '</kbd></td><td>' + esc(r[1]) + '</td></tr>'; }).join('') +
+      '</table><div class="actions"><button class="primary" data-close>閉じる</button></div>');
+  };
+  C.about = function () {
+    modal('<h2>VectorCraft Web</h2><p>オープンソースのベクターイラストレーションアプリ <b>VectorCraft</b> (ArtCraft team, MIT / Apache-2.0) を元にした、' +
+      'Google Apps Script の Web アプリとして動くブラウザ版エディタです。</p>' +
+      '<p>VectorCraft の <code>.vectorcraft</code> ファイル形式 (format version 4) をそのまま読み書きするので、デスクトップ版と行き来できます。' +
+      '未対応の機能（効果の多く、シンボル、3D など）のデータも保存時にそのまま残ります。</p>' +
+      '<p class="muted">保存先: ' + esc(VC.Storage.place) + '</p><div class="actions"><button class="primary" data-close>閉じる</button></div>');
+  };
+
+  /* ----- SVG import */
+  function importSvg(text, name) {
+    var doc = new DOMParser().parseFromString(text, 'image/svg+xml');
+    var svg = doc.documentElement;
+    if (!svg || svg.nodeName.toLowerCase() !== 'svg') throw new Error('SVG を解析できませんでした');
+    var host = document.createElement('div'); host.style.cssText = 'position:absolute;left:-99999px;top:0;width:10px;height:10px;overflow:hidden';
+    host.appendChild(document.importNode(svg, true)); document.body.appendChild(host);
+    var live = host.firstChild;
+    var grads = {};
+    $$('linearGradient, radialGradient', live).forEach(function (g) { if (g.id) grads[g.id] = g; });
+    function gradStops(g) {
+      var st = $$('stop', g);
+      if (!st.length) { var href = g.getAttribute('href') || g.getAttribute('xlink:href'); if (href && grads[href.slice(1)]) return gradStops(grads[href.slice(1)]); }
+      return st.map(function (s) {
+        var cs = getComputedStyle(s);
+        var off = s.getAttribute('offset') || '0'; off = /%$/.test(off) ? parseFloat(off) / 100 : parseFloat(off);
+        return { offset: off || 0, color: VC.Color.fromCss(cs.stopColor || s.getAttribute('stop-color') || '#000') || VC.Color.fromHex('#000'),
+          opacity: parseFloat(cs.stopOpacity || s.getAttribute('stop-opacity') || 1), midpoint: 0.5 };
+      });
+    }
+    function paintFrom(v, M) {
+      if (!v || v === 'none') return VC.Paint.none();
+      var m = /url\(["']?#([^"')]+)["']?\)/.exec(v);
+      if (m) {
+        var g = grads[m[1]]; if (!g) return VC.Paint.solid('#000000');
+        var stops = gradStops(g);
+        var user = g.getAttribute('gradientUnits') === 'userSpaceOnUse';
+        if (g.nodeName === 'radialGradient') {
+          var p = VC.Paint.radial(stops);
+          if (user) { var c = A.apply(M, [parseFloat(g.getAttribute('cx')) || 0, parseFloat(g.getAttribute('cy')) || 0]); var r = (parseFloat(g.getAttribute('r')) || 0) * A.meanScale(M);
+            p.geom = { start: { x: c[0], y: c[1] }, end: { x: c[0] + r, y: c[1] }, aspect: 1 }; }
+          return p;
+        }
+        var lp = VC.Paint.linear(stops, 0);
+        var x1 = parseFloat(g.getAttribute('x1') || 0), y1 = parseFloat(g.getAttribute('y1') || 0), x2 = parseFloat(g.getAttribute('x2') || (user ? 0 : 1)), y2 = parseFloat(g.getAttribute('y2') || 0);
+        if (user) { var s = A.apply(M, [x1, y1]), e = A.apply(M, [x2, y2]); lp.geom = { start: { x: s[0], y: s[1] }, end: { x: e[0], y: e[1] }, aspect: 1 }; }
+        else lp.angle = -Math.atan2(y2 - y1, x2 - x1) * 180 / Math.PI;
+        return lp;
+      }
+      var c2 = VC.Color.fromCss(v);
+      return c2 ? VC.Paint.solid(c2) : VC.Paint.none();
+    }
+    function ctm(el) {
+      var m = A.I();
+      if (el.transform && el.transform.baseVal && el.transform.baseVal.numberOfItems) {
+        var t = el.transform.baseVal.consolidate().matrix; m = [t.a, t.b, t.c, t.d, t.e, t.f];
+      }
+      return m;
+    }
+    function appearanceOf(el, M) {
+      var cs = getComputedStyle(el);
+      var ap = VC.Appearance.make(paintFrom(cs.fill, M), paintFrom(cs.stroke, M), parseFloat(cs.strokeWidth) * A.meanScale(M) || 0);
+      var st = ap.items[1];
+      if (cs.strokeLinecap && cs.strokeLinecap !== 'butt') st.cap = cs.strokeLinecap[0].toUpperCase() + cs.strokeLinecap.slice(1);
+      if (cs.strokeLinejoin && cs.strokeLinejoin !== 'miter') st.join = cs.strokeLinejoin[0].toUpperCase() + cs.strokeLinejoin.slice(1);
+      if (cs.strokeDasharray && cs.strokeDasharray !== 'none') st.dash = { pattern: cs.strokeDasharray.split(/[ ,]+/).map(parseFloat).filter(isFinite), offset: 0, align_corners: false };
+      if (parseFloat(cs.fillOpacity) < 1) ap.items[0].opacity = parseFloat(cs.fillOpacity);
+      if (parseFloat(cs.strokeOpacity) < 1) st.opacity = parseFloat(cs.strokeOpacity);
+      if (cs.fillRule === 'evenodd') ap._evenodd = true;
+      return ap;
+    }
+    function num(el, a) { return parseFloat(el.getAttribute(a)) || 0; }
+    function shapePath(el) {
+      switch (el.nodeName.toLowerCase()) {
+        case 'path': return VC.SvgPath.parse(el.getAttribute('d'));
+        case 'rect': { var rx = num(el, 'rx') || num(el, 'ry'); return G.rect(num(el, 'x'), num(el, 'y'), num(el, 'width'), num(el, 'height'), rx); }
+        case 'circle': return G.ellipse(num(el, 'cx'), num(el, 'cy'), num(el, 'r'), num(el, 'r'));
+        case 'ellipse': return G.ellipse(num(el, 'cx'), num(el, 'cy'), num(el, 'rx'), num(el, 'ry'));
+        case 'line': return { subpaths: [{ anchors: [{ p: [num(el, 'x1'), num(el, 'y1')] }, { p: [num(el, 'x2'), num(el, 'y2')] }], closed: false }] };
+        case 'polyline': case 'polygon': {
+          var v = (el.getAttribute('points') || '').trim().split(/[\s,]+/).map(parseFloat), a = [];
+          for (var i = 0; i + 1 < v.length; i += 2) a.push({ p: [v[i], v[i + 1]] });
+          return { subpaths: [{ anchors: a, closed: el.nodeName.toLowerCase() === 'polygon' }] };
+        }
+      }
+      return null;
+    }
+    function walk(el, M) {
+      var out = [];
+      Array.prototype.forEach.call(el.children, function (c) {
+        var tag = c.nodeName.toLowerCase();
+        if (/^(defs|style|title|desc|metadata|clippath|mask|lineargradient|radialgradient|pattern|symbol|filter|script)$/.test(tag)) return;
+        var cs = getComputedStyle(c);
+        if (cs.display === 'none') return;
+        var Mc = A.mul(M, ctm(c));
+        var n = null;
+        if (tag === 'g' || tag === 'a' || tag === 'svg') {
+          var kids = walk(c, tag === 'svg' ? A.mul(Mc, A.translate(num(c, 'x'), num(c, 'y'))) : Mc);
+          if (!kids.length) return;
+          n = newNode({ type: 'group', children: kids, clip: false }, null, c.id || null);
+        } else if (tag === 'text') {
+          var x = num(c, 'x'), y = num(c, 'y');
+          var st = textStyleDefault();
+          st.font_family = (cs.fontFamily || 'Source Sans 3').split(',')[0].replace(/["']/g, '').trim();
+          st.size = parseFloat(cs.fontSize) || 16;
+          st.font_style = +cs.fontWeight >= 700 ? 'Bold' : +cs.fontWeight >= 600 ? 'Semibold' : 'Regular';
+          st.fill = paintFrom(cs.fill, Mc);
+          n = newNode({ type: 'text', kind: { kind: 'point' }, xf: A.mul(Mc, A.translate(x, y)), runs: [{ text: c.textContent, style: st }],
+            para: { justify: cs.textAnchor === 'middle' ? 'Center' : cs.textAnchor === 'end' ? 'Right' : 'Left', left_indent: 0, right_indent: 0, first_line_indent: 0, space_before: 0, space_after: 0, hyphenate: false } });
+        } else {
+          var path = shapePath(c);
+          if (!path || !path.subpaths.length) return;
+          var ap = appearanceOf(c, Mc);
+          var evenodd = ap._evenodd; delete ap._evenodd;
+          n = newNode({ type: 'path', path: path }, ap, c.id || null);
+          if (evenodd) n.kind.rule = 'EvenOdd';
+          VC.Xform.node(n, Mc);
+          // the gradient geometry was already mapped by paintFrom → undo the double mapping
+          (n.appearance.items || []).forEach(function (it) {
+            var g = it.paint && it.paint.geom; if (!g) return;
+            var inv = A.inv(Mc), s = A.apply(inv, [g.start.x, g.start.y]), e = A.apply(inv, [g.end.x, g.end.y]);
+            g.start = { x: s[0], y: s[1] }; g.end = { x: e[0], y: e[1] };
+          });
+        }
+        if (n) {
+          var op = parseFloat(cs.opacity); if (op < 1) n.opacity = op;
+          out.push(n);
+        }
+      });
+      return out;
+    }
+    try {
+      var M0 = A.I();
+      var vb = live.viewBox && live.viewBox.baseVal;
+      if (vb && vb.width) M0 = A.translate(-vb.x, -vb.y);
+      var nodes = walk(live, M0);
+      if (!nodes.length) throw new Error('取り込める図形がありません');
+      pushUndo();
+      var g = newNode({ type: 'group', children: nodes, clip: false }, null, name.replace(/\.svg$/i, ''));
+      var ab = abRect(); VC.Xform.node(g, A.translate(ab.x, ab.y));
+      insertNode(g);
+      S.sel = [g.id]; changed();
+      toast('SVG を読み込みました (' + nodes.length + ' 個のオブジェクト)');
+    } finally { host.remove(); }
+  }
+
+  /* ================================================================ modal & menus */
+  function modal(html) {
+    $('#modalBody').innerHTML = html; $('#modal').classList.remove('hidden');
+    $$('[data-close]', $('#modal')).forEach(function (b) { b.addEventListener('click', closeModal); });
+    var first = $('#modal input'); if (first) setTimeout(function () { first.focus(); }, 0);
+  }
+  function closeModal() { $('#modal').classList.add('hidden'); $('#modalBody').innerHTML = ''; }
+  $('#modal').addEventListener('pointerdown', function (e) { if (e.target === this) closeModal(); });
+
+  function closeMenus() { $$('.menu.open').forEach(function (m) { m.classList.remove('open'); }); }
+  $$('.menu-btn').forEach(function (b) {
+    b.addEventListener('click', function (e) {
+      var m = b.parentNode, was = m.classList.contains('open'); closeMenus(); if (!was) m.classList.add('open'); e.stopPropagation();
+    });
+    b.addEventListener('mouseenter', function () { if ($('.menu.open') && !b.parentNode.classList.contains('open')) { closeMenus(); b.parentNode.classList.add('open'); } });
+  });
+  document.addEventListener('click', function (e) {
+    var c = e.target.closest && e.target.closest('[data-cmd]');
+    if (c) { closeMenus(); run(c.getAttribute('data-cmd')); return; }
+    if (!e.target.closest || !e.target.closest('.menu')) closeMenus();
+  });
+  function run(cmd) {
+    commitTextEdit();
+    if (C[cmd]) { try { C[cmd](); } catch (err) { console.error(err); alert('エラー: ' + err.message); } }
+  }
+  $$('#toolbar [data-tool]').forEach(function (b) { b.addEventListener('click', function () { setTool(b.getAttribute('data-tool')); }); });
+  $('#zoomInBtn').addEventListener('click', C.zoomIn); $('#zoomOutBtn').addEventListener('click', C.zoomOut);
+  $('#docTitle').addEventListener('click', function () {
+    var n = prompt('ドキュメント名', baseName()); if (!n) return;
+    S.fileName = n + '.vectorcraft'; S.root.document.title = n; setDirty(true);
+  });
+
+  /* ================================================================ fill / stroke wells */
+  var colorInput = document.createElement('input'); colorInput.type = 'color'; colorInput.style.cssText = 'position:fixed;left:-100px;top:0;opacity:0';
+  document.body.appendChild(colorInput);
+  function syncWells() {
+    var f = S.defFill, s = S.defStroke;
+    var targets = paintTargets();
+    if (targets.length) {
+      var t = targets[0];
+      if (t.kind.type === 'text') { var st = (t.kind.runs[0] || {}).style || {}; f = st.fill || VC.Paint.none(); s = st.stroke || VC.Paint.none(); }
+      else {
+        var fi = VC.Appearance.fillItem(t), si = VC.Appearance.strokeItem(t);
+        var ap = t.appearance || (t.kind.type === 'compound' && t.kind.children[0] && t.kind.children[0].appearance);
+        f = fi ? fi.paint : VC.Paint.none(); s = si ? si.paint : VC.Paint.none();
+      }
+    }
+    function paintBg(el, p) {
+      el.classList.toggle('none', !p || p.type === 'none');
+      if (p && p.type === 'gradient') {
+        el.style.background = 'linear-gradient(90deg,' + p.gradient.stops.map(function (x) { return VC.Color.css(x.color) + ' ' + Math.round(x.offset * 100) + '%'; }).join(',') + ')';
+      } else el.style.background = p && p.type === 'solid' ? VC.Color.css(p.color) : '';
+    }
+    paintBg($('#wellFill'), f); paintBg($('#wellStroke'), s);
+    $('#colorWells').classList.toggle('stroke-active', !S.fillActive);
+  }
+  function setPaint(which, paint, live) {
+    if (which === 'fill') S.defFill = VC.clone(paint); else S.defStroke = VC.clone(paint);
+    var targets = paintTargets();
+    if (targets.length) {
+      if (!live) pushUndo();
+      targets.forEach(function (t) {
+        if (t.kind.type === 'text') {
+          t.kind.runs.forEach(function (r) {
+            if (which === 'fill') r.style.fill = VC.clone(paint);
+            else { r.style.stroke = VC.clone(paint); if (paint.type !== 'none' && !r.style.stroke_width) r.style.stroke_width = 1; }
+          });
+          return;
+        }
+        var it = which === 'fill' ? VC.Appearance.fillItem(t, true) : VC.Appearance.strokeItem(t, true);
+        it.paint = VC.clone(paint);
+        if (which === 'stroke' && paint.type !== 'none' && !(it.width > 0)) it.width = S.defWidth || 1;
+      });
+      if (live) { renderContent(); drawOverlay(); } else changed();
+    }
+    syncWells();
+  }
+  function pickColor(which) {
+    var cur = which === 'fill' ? S.defFill : S.defStroke;
+    var targets = paintTargets();
+    if (targets.length) {
+      var t = targets[0];
+      var it = t.kind.type === 'text' ? { paint: (t.kind.runs[0].style || {})[which] } : (which === 'fill' ? VC.Appearance.fillItem(t) : VC.Appearance.strokeItem(t));
+      if (it && it.paint) cur = it.paint;
+    }
+    colorInput.value = VC.Paint.css(cur) === 'none' ? '#000000' : VC.Paint.css(cur);
+    var started = false;
+    colorInput.oninput = function () { if (!started) { pushUndo(); started = true; } setPaint(which, VC.Paint.solid(colorInput.value), true); };
+    colorInput.onchange = function () { changed(); };
+    colorInput.click();
+  }
+  $('#wellFill').addEventListener('click', function () { if (S.fillActive) pickColor('fill'); else { S.fillActive = true; syncWells(); } });
+  $('#wellStroke').addEventListener('click', function () { if (!S.fillActive) pickColor('stroke'); else { S.fillActive = false; syncWells(); } });
+  function swapWells() {
+    var targets = paintTargets();
+    if (targets.length) {
+      pushUndo();
+      targets.forEach(function (t) {
+        if (t.kind.type === 'text') return;
+        var f = VC.Appearance.fillItem(t, true), s = VC.Appearance.strokeItem(t, true), tmp = f.paint;
+        f.paint = s.paint; s.paint = tmp; if (s.paint.type !== 'none' && !(s.width > 0)) s.width = 1;
+      });
+      changed();
+    }
+    var tmp2 = S.defFill; S.defFill = S.defStroke; S.defStroke = tmp2; syncWells();
+  }
+  $('#swapWells').addEventListener('click', swapWells);
+  function defaultWells() { setPaint('fill', VC.Paint.solid('#ffffff')); setPaint('stroke', VC.Paint.solid('#000000')); }
+  $('#defaultWells').addEventListener('click', defaultWells);
+
+  /* ================================================================ layers panel */
+  function renderLayersPanel() {
+    var html = '';
+    var selSet = {}; S.sel.forEach(function (id) { selSet[id] = 1; });
+    // keep the selection's ancestors expanded
+    S.sel.forEach(function (id) { D.ancestors(S.root, id).forEach(function (a) { S.expanded[a] = true; }); });
+    function row(n, depth) {
+      var ch = D.children(n), isLayer = n.kind.type === 'layer';
+      var exp = !!S.expanded[n.id];
+      var cls = 'lrow' + (isLayer ? ' layer' : '') + (selSet[n.id] ? ' sel' : '') + (n.visible === false ? ' hiddenItem' : '') +
+        (isLayer && n.id === S.activeLayerId ? ' active-layer' : '');
+      html += '<div class="' + cls + '" draggable="true" data-lid="' + n.id + '" style="padding-left:' + (4 + depth * 12) + 'px">' +
+        '<span class="tw" data-tw="' + n.id + '">' + (ch && ch.length ? (exp ? '▾' : '▸') : '') + '</span>' +
+        '<span class="eye" data-eye="' + n.id + '" title="表示 / 非表示">' + (n.visible === false ? '◌' : '👁') + '</span>' +
+        '<span class="lock" data-lock="' + n.id + '" title="ロック">' + (n.locked ? '🔒' : '·') + '</span>' +
+        '<span class="name">' + esc(D.displayName(n)) + '</span>' + (isLayer ? '' : '<span class="kind">' + esc(D.kindLabel(n)) + '</span>') + '</div>';
+      if (ch && exp) for (var i = ch.length - 1; i >= 0; i--) row(ch[i], depth + 1);
+    }
+    for (var i = layers().length - 1; i >= 0; i--) row(layers()[i], 0);
+    $('#layers').innerHTML = html;
+  }
+  var lp = $('#layers');
+  lp.addEventListener('click', function (e) {
+    var t = e.target;
+    var tw = t.getAttribute('data-tw'), eye = t.getAttribute('data-eye'), lk = t.getAttribute('data-lock');
+    if (tw) { S.expanded[tw] = !S.expanded[tw]; renderLayersPanel(); return; }
+    if (eye) { pushUndo(); var n = nodeOf(+eye); if (n.visible === false) delete n.visible; else n.visible = false; S.sel = S.sel.filter(function (x) { return x !== +eye; }); changed(); return; }
+    if (lk) { pushUndo(); var m = nodeOf(+lk); if (m.locked) delete m.locked; else m.locked = true; S.sel = S.sel.filter(function (x) { return x !== +lk; }); changed(); return; }
+    var r = t.closest('.lrow'); if (!r) return;
+    var id = +r.getAttribute('data-lid'), node = nodeOf(id);
+    if (node.kind.type === 'layer') { S.activeLayerId = id; if (!e.shiftKey) S.sel = []; selectionChanged(); return; }
+    if (S.tool !== 'select' && S.tool !== 'direct') setTool('select');
+    var anc = D.ancestors(S.root, id);
+    if (S.isolate != null && anc.indexOf(S.isolate) < 0) S.isolate = null;
+    if (anc.length > 1 && S.tool === 'select') S.isolate = anc[anc.length - 1];
+    if (e.shiftKey) { var i = S.sel.indexOf(id); if (i >= 0) S.sel.splice(i, 1); else S.sel.push(id); }
+    else S.sel = [id];
+    selectionChanged();
+  });
+  lp.addEventListener('dblclick', function (e) {
+    var r = e.target.closest('.lrow'); if (!r) return;
+    var n = nodeOf(+r.getAttribute('data-lid'));
+    var name = prompt('名前', n.name || ''); if (name == null) return;
+    pushUndo(); if (name) n.name = name; else delete n.name; changed();
+  });
+  var dragId = null;
+  lp.addEventListener('dragstart', function (e) { var r = e.target.closest('.lrow'); if (!r) return; dragId = +r.getAttribute('data-lid'); e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/plain', String(dragId)); });
+  function dropMode(e, r) {
+    var n = nodeOf(+r.getAttribute('data-lid')), rect = r.getBoundingClientRect(), y = (e.clientY - rect.top) / rect.height;
+    if (D.isContainer(n) && y > 0.3 && y < 0.7) return 'into';
+    return y < 0.5 ? 'above' : 'below';
+  }
+  lp.addEventListener('dragover', function (e) {
+    var r = e.target.closest('.lrow'); if (!r || dragId == null) return;
+    e.preventDefault();
+    $$('.lrow', lp).forEach(function (x) { x.classList.remove('drop-before', 'drop-into'); });
+    var m = dropMode(e, r);
+    if (m === 'into') r.classList.add('drop-into'); else if (m === 'above') r.classList.add('drop-before');
+    else { var nx = r.nextElementSibling; if (nx) nx.classList.add('drop-before'); }
+  });
+  lp.addEventListener('drop', function (e) {
+    e.preventDefault();
+    var r = e.target.closest('.lrow'); if (!r || dragId == null) return;
+    var targetId = +r.getAttribute('data-lid'), mode = dropMode(e, r), src = dragId; dragId = null;
+    if (targetId === src || D.ancestors(S.root, targetId).indexOf(src) >= 0) { renderLayersPanel(); return; }
+    var sn = nodeOf(src), tf = find(targetId);
+    if (sn.kind.type === 'layer' && (mode === 'into' || tf.parent)) { if (tf.layer.id === src) return; mode = mode === 'into' ? 'above' : mode; tf = find(tf.layer.id); }
+    pushUndo();
+    var sf = find(src); sf.list.splice(sf.index, 1);
+    tf = find(targetId);
+    if (sn.kind.type === 'layer' && tf.parent) tf = find(tf.layer.id);
+    if (mode === 'into') { D.children(tf.node).push(sn); S.expanded[tf.node.id] = true; }
+    else tf.list.splice(mode === 'above' ? tf.index + 1 : tf.index, 0, sn); // panel shows reversed order
+    changed();
+  });
+  lp.addEventListener('dragend', function () { dragId = null; $$('.lrow', lp).forEach(function (x) { x.classList.remove('drop-before', 'drop-into'); }); });
+
+  /* ================================================================ properties panel */
+  var BLENDS = ['Normal', 'Darken', 'Multiply', 'ColorBurn', 'Lighten', 'Screen', 'ColorDodge', 'Overlay', 'SoftLight', 'HardLight', 'Difference', 'Exclusion', 'Hue', 'Saturation', 'Color', 'Luminosity'];
+  var FONTS = ['Source Sans 3', 'Noto Sans JP', 'JetBrains Mono', 'Arial', 'Georgia', 'Times New Roman', 'Courier New', 'sans-serif', 'serif'];
+  function opt(v, cur, label) { return '<option value="' + esc(v) + '"' + (v === cur ? ' selected' : '') + '>' + esc(label || v) + '</option>'; }
+  function paintEditor(which, paint, width, item) {
+    var type = !paint || paint.type === 'none' ? 'none' : paint.type === 'solid' ? 'solid' : paint.type === 'gradient' ? (paint.gradient.kind === 'Radial' ? 'radial' : 'linear') : 'other';
+    var h = '<div class="row"><label>' + (which === 'fill' ? '塗り' : '線') + '</label><div class="paint-row" style="flex:1"><select data-ptype="' + which + '">' +
+      opt('none', type, 'なし') + opt('solid', type, '単色') + opt('linear', type, '線形グラデーション') + opt('radial', type, '円形グラデーション') +
+      (type === 'other' ? opt('other', type, '(パターン)') : '') + '</select>';
+    if (type === 'solid') h += '<input type="color" data-pcolor="' + which + '" value="' + VC.Color.css(paint.color) + '">';
+    h += '</div></div>';
+    if (type === 'linear' || type === 'radial') {
+      var stops = paint.gradient.stops;
+      h += '<div class="row"><label></label><div style="flex:1"><div class="grad-preview" style="background:linear-gradient(90deg,' +
+        stops.map(function (s) { return VC.Color.css(s.color) + ' ' + Math.round(s.offset * 100) + '%'; }).join(',') + ')"></div>' +
+        '<div class="stops">' + stops.map(function (s, i) { return '<input type="color" data-stop="' + which + ':' + i + '" value="' + VC.Color.css(s.color) + '" title="位置 ' + Math.round(s.offset * 100) + '%">'; }).join('') +
+        '<button data-stopadd="' + which + '" title="分岐点を追加">＋</button>' + (stops.length > 2 ? '<button data-stopdel="' + which + '" title="最後の分岐点を削除">−</button>' : '') +
+        (type === 'linear' ? ' <label class="muted">角度 <input type="number" data-gangle="' + which + '" value="' + VC.round(paint.angle || 0, 1) + '" style="width:56px"></label>' : '') + '</div></div></div>';
+    }
+    if (which === 'stroke' && item) {
+      h += '<div class="grid2"><label>幅 <input type="number" min="0" step="0.5" data-sw value="' + VC.round(width || 0, 2) + '"></label>' +
+        '<label>破線 <input type="text" data-sdash placeholder="例: 6 3" value="' + esc(item.dash && item.dash.pattern ? item.dash.pattern.join(' ') : '') + '"></label>' +
+        '<label>線端 <select data-scap>' + opt('Butt', item.cap || 'Butt', 'なし') + opt('Round', item.cap || 'Butt', '丸型') + opt('Square', item.cap || 'Butt', '突出') + '</select></label>' +
+        '<label>角 <select data-sjoin>' + opt('Miter', item.join || 'Miter', 'マイター') + opt('Round', item.join || 'Miter', 'ラウンド') + opt('Bevel', item.join || 'Miter', 'ベベル') + '</select></label>' +
+        '<label>矢印 <select data-sarrow>' + opt('', item.end_arrow ? (item.start_arrow ? 'both' : 'end') : (item.start_arrow ? 'start' : ''), 'なし') +
+        opt('end', item.end_arrow ? (item.start_arrow ? 'both' : 'end') : (item.start_arrow ? 'start' : ''), '終点') +
+        opt('start', item.end_arrow ? (item.start_arrow ? 'both' : 'end') : (item.start_arrow ? 'start' : ''), '始点') +
+        opt('both', item.end_arrow ? (item.start_arrow ? 'both' : 'end') : (item.start_arrow ? 'start' : ''), '両端') + '</select></label></div>';
+    }
+    return h;
+  }
+
+  function renderProps() {
+    var el = $('#props'); el.className = 'props';
+    if (!S.sel.length) {
+      var d = S.root.document, ab = d.artboards[S.artboard] || d.artboards[0];
+      var h = '<div class="muted">選択なし</div><div class="sub">ドキュメント</div>' +
+        '<div class="grid2"><label>幅 <input type="number" data-abw value="' + VC.round(ab.rect.x1 - ab.rect.x0, 2) + '"></label>' +
+        '<label>高さ <input type="number" data-abh value="' + VC.round(ab.rect.y1 - ab.rect.y0, 2) + '"></label></div>' +
+        '<div class="sub">新しいオブジェクトの初期設定</div>' + paintEditor('fill', S.defFill) + paintEditor('stroke', S.defStroke) +
+        '<div class="grid2"><label>線幅 <input type="number" min="0" step="0.5" data-defw value="' + S.defWidth + '"></label>' +
+        '<label>角丸 <input type="number" min="0" data-rr value="' + S.rectRadius + '"></label>' +
+        '<label>多角形 <input type="number" min="3" max="64" data-sides value="' + S.polySides + '"></label>' +
+        '<label>スター <input type="number" min="3" max="64" data-pts value="' + S.starPoints + '"></label>' +
+        '<label>内径比 <input type="number" min="0.05" max="1" step="0.05" data-ratio value="' + S.starRatio + '"></label>' +
+        '<label>ブレンド <input type="number" min="1" max="256" data-bsteps value="' + S.blendSteps + '"></label>' +
+        '<label>文字 pt <input type="number" min="1" data-tsize value="' + (S.textSize || 24) + '"></label></div>' +
+        '<label class="chk"><input type="checkbox" data-scalestrokes' + (S.scaleStrokes ? ' checked' : '') + '> 線幅も拡大・縮小</label>';
+      el.innerHTML = h;
+      bindProps(el, true);
+      return;
+    }
+    var b = boundsOf(S.sel) || { x: 0, y: 0, w: 0, h: 0 };
+    var one = S.sel.length === 1 ? nodeOf(S.sel[0]) : null;
+    var h2 = '';
+    if (one) h2 += '<div class="row"><label>名前</label><input type="text" data-name value="' + esc(one.name || '') + '" placeholder="' + esc(D.displayName(one)) + '"></div>';
+    else h2 += '<div class="muted">' + S.sel.length + ' 個のオブジェクト</div>';
+    h2 += '<div class="grid2"><label>X <input type="number" step="1" data-geo="x" value="' + VC.round(b.x, 2) + '"></label><label>Y <input type="number" step="1" data-geo="y" value="' + VC.round(b.y, 2) + '"></label>' +
+      '<label>W <input type="number" step="1" min="0" data-geo="w" value="' + VC.round(b.w, 2) + '"></label><label>H <input type="number" step="1" min="0" data-geo="h" value="' + VC.round(b.h, 2) + '"></label>' +
+      '<label>回転 <input type="number" step="15" data-rot value="0" title="入力した角度だけ回転"></label>' +
+      '<label><input type="checkbox" data-lockratio checked> 比率固定</label></div>';
+    var first = S.sel.map(nodeOf)[0];
+    var opac = first.opacity == null ? 1 : first.opacity;
+    h2 += '<div class="sub">透明</div><div class="row"><label>不透明度</label><input type="range" min="0" max="100" data-opacity value="' + Math.round(opac * 100) + '"><span style="width:34px;text-align:right">' + Math.round(opac * 100) + '%</span></div>' +
+      '<div class="row"><label>描画モード</label><select data-blend>' + BLENDS.map(function (m) { return opt(m, first.blend || 'Normal'); }).join('') + '</select></div>';
+    var targets = paintTargets();
+    var tgt = targets[0];
+    if (tgt && tgt.kind.type !== 'text') {
+      var fi = VC.Appearance.fillItem(tgt), si = VC.Appearance.strokeItem(tgt);
+      h2 += '<div class="sub">アピアランス' + (targets.length > 1 ? ' (' + targets.length + ' 個に適用)' : '') + '</div>' +
+        paintEditor('fill', fi ? fi.paint : null) + paintEditor('stroke', si ? si.paint : null, si ? si.width : 0, si || { });
+    }
+    var texts = targets.filter(function (t) { return t.kind.type === 'text'; });
+    if (texts.length) {
+      var tk = texts[0].kind, st = (tk.runs[0] || {}).style || {};
+      h2 += '<div class="sub">文字</div>' + (texts.length === 1 ? '<textarea data-ttext>' + esc(tk.runs.map(function (r) { return r.text; }).join('')) + '</textarea>' : '') +
+        '<div class="row"><label>フォント</label><select data-tfont>' + FONTS.concat(FONTS.indexOf(st.font_family) < 0 && st.font_family ? [st.font_family] : []).map(function (f) { return opt(f, st.font_family); }).join('') + '</select></div>' +
+        '<div class="grid2"><label>スタイル <select data-tstyle>' + ['Regular', 'Semibold', 'Bold', 'Italic', 'Bold Italic', 'Light'].concat(['Regular', 'Semibold', 'Bold', 'Italic', 'Bold Italic', 'Light'].indexOf(st.font_style) < 0 ? [st.font_style] : []).map(function (f) { return opt(f, st.font_style); }).join('') + '</select></label>' +
+        '<label>サイズ <input type="number" min="1" data-tsz value="' + VC.round(st.size || 12, 2) + '"></label>' +
+        '<label>トラッキング <input type="number" step="10" data-ttrack value="' + VC.round(st.tracking || 0, 1) + '"></label>' +
+        '<label>揃え <select data-tjust>' + opt('Left', (tk.para || {}).justify || 'Left', '左') + opt('Center', (tk.para || {}).justify, '中央') + opt('Right', (tk.para || {}).justify, '右') + '</select></label></div>' +
+        paintEditor('fill', st.fill || VC.Paint.none()) + paintEditor('stroke', st.stroke || VC.Paint.none(), st.stroke_width || 0, {});
+    }
+    // effects
+    var fx = (first.appearance && first.appearance.effects) || [];
+    function hasFx(id) { return fx.some(function (e) { return e.id === id && e.visible !== false; }); }
+    function fxp(id) { var e = fx.filter(function (x) { return x.id === id; })[0]; return e ? e.params || {} : {}; }
+    var ds = fxp('stylize.dropShadow'), og = fxp('stylize.outerGlow'), gb = fxp('blur.gaussian');
+    h2 += '<div class="sub">効果</div>' +
+      '<label class="chk"><input type="checkbox" data-fx="stylize.dropShadow"' + (hasFx('stylize.dropShadow') ? ' checked' : '') + '> ドロップシャドウ</label>' +
+      (hasFx('stylize.dropShadow') ? '<div class="grid2"><label>X <input type="number" data-fxp="stylize.dropShadow:x" value="' + (ds.x == null ? 7 : ds.x) + '"></label><label>Y <input type="number" data-fxp="stylize.dropShadow:y" value="' + (ds.y == null ? 7 : ds.y) + '"></label>' +
+        '<label>ぼかし <input type="number" min="0" data-fxp="stylize.dropShadow:blur" value="' + (ds.blur == null ? 5 : ds.blur) + '"></label><label>色 <input type="color" data-fxc="stylize.dropShadow" value="' + (ds.color || '#000000') + '"></label></div>' : '') +
+      '<label class="chk"><input type="checkbox" data-fx="stylize.outerGlow"' + (hasFx('stylize.outerGlow') ? ' checked' : '') + '> 光彩 (外側)</label>' +
+      (hasFx('stylize.outerGlow') ? '<div class="grid2"><label>ぼかし <input type="number" min="0" data-fxp="stylize.outerGlow:blur" value="' + (og.blur == null ? 5 : og.blur) + '"></label><label>色 <input type="color" data-fxc="stylize.outerGlow" value="' + (og.color || '#ffff00') + '"></label></div>' : '') +
+      '<label class="chk"><input type="checkbox" data-fx="blur.gaussian"' + (hasFx('blur.gaussian') ? ' checked' : '') + '> ぼかし (ガウス)</label>' +
+      (hasFx('blur.gaussian') ? '<div class="grid2"><label>半径 <input type="number" min="0" data-fxp="blur.gaussian:radius" value="' + (gb.radius == null ? 5 : gb.radius) + '"></label></div>' : '');
+    if (one && one.kind.type === 'blend') {
+      h2 += '<div class="sub">ブレンド</div><div class="row"><label>ステップ数</label><input type="number" min="1" max="256" data-blendsteps value="' + ((one.kind.spec && one.kind.spec.spacing && one.kind.spec.spacing.steps) || 16) + '"></div>';
+    }
+    if (one && one.kind.type === 'repeat' && one.kind.kind && one.kind.kind.type === 'radial') {
+      h2 += '<div class="sub">リピート (放射状)</div><div class="row"><label>個数</label><input type="number" min="1" max="200" data-repeatn value="' + (one.kind.kind.instances || 6) + '"></div>';
+    }
+    if (one && one.kind.type === 'compound') {
+      h2 += '<div class="sub">複合パス</div><div class="row"><label>塗り規則</label><select data-rule>' + opt('NonZero', one.kind.rule, '0 以外の巻き数') + opt('EvenOdd', one.kind.rule, '奇偶') + '</select></div>';
+    }
+    el.innerHTML = h2;
+    bindProps(el, false);
+  }
+
+  function bindProps(el, noSel) {
+    function on(sel, ev, fn) { $$(sel, el).forEach(function (i) { i.addEventListener(ev, function (e) { fn(i, e); }); }); }
+    function setPaintProp(which, paint) {
+      if (noSel) { if (which === 'fill') S.defFill = paint; else S.defStroke = paint; syncWells(); renderProps(); return; }
+      setPaint(which, paint);
+    }
+    function currentPaint(which) {
+      if (noSel) return which === 'fill' ? S.defFill : S.defStroke;
+      var t = paintTargets()[0]; if (!t) return VC.Paint.none();
+      if (t.kind.type === 'text') return (t.kind.runs[0].style || {})[which] || VC.Paint.none();
+      var it = which === 'fill' ? VC.Appearance.fillItem(t) : VC.Appearance.strokeItem(t);
+      return it ? it.paint : VC.Paint.none();
+    }
+    on('[data-ptype]', 'change', function (i) {
+      var which = i.getAttribute('data-ptype'), v = i.value, cur = currentPaint(which);
+      var base = VC.Paint.css(cur) === 'none' ? (which === 'fill' ? '#808080' : '#000000') : VC.Paint.css(cur);
+      var rgb = VC.Color.rgb(VC.Color.fromHex(base)), light = rgb[0] * 0.3 + rgb[1] * 0.59 + rgb[2] * 0.11 > 0.6;
+      var other = light ? '#1f1147' : '#ffffff';
+      var p = v === 'none' ? VC.Paint.none() : v === 'solid' ? VC.Paint.solid(base) :
+        v === 'linear' ? VC.Paint.linear([VC.Paint.stop(0, base), VC.Paint.stop(1, other)], 0) : VC.Paint.radial([VC.Paint.stop(0, other), VC.Paint.stop(1, base)]);
+      if (cur && cur.type === 'gradient' && (v === 'linear' || v === 'radial')) { p.gradient.stops = VC.clone(cur.gradient.stops); }
+      setPaintProp(which, p);
+    });
+    on('[data-pcolor]', 'input', function (i) {
+      var which = i.getAttribute('data-pcolor');
+      if (noSel) { if (which === 'fill') S.defFill = VC.Paint.solid(i.value); else S.defStroke = VC.Paint.solid(i.value); syncWells(); return; }
+      if (!i._u) { pushUndo(); i._u = true; }
+      setPaint(which, VC.Paint.solid(i.value), true);
+    });
+    on('[data-pcolor]', 'change', function () { if (!noSel) changed(); });
+    on('[data-stop]', 'input', function (i) {
+      var parts = i.getAttribute('data-stop').split(':'), which = parts[0], idx = +parts[1];
+      var p = VC.clone(currentPaint(which)); p.gradient.stops[idx].color = VC.Color.fromHex(i.value);
+      if (noSel) { setPaintProp(which, p); return; }
+      if (!i._u) { pushUndo(); i._u = true; }
+      setPaint(which, p, true);
+    });
+    on('[data-stop]', 'change', function () { if (!noSel) changed(); });
+    on('[data-stopadd]', 'click', function (i) {
+      var which = i.getAttribute('data-stopadd'), p = VC.clone(currentPaint(which)), st = p.gradient.stops;
+      st.forEach(function (s, k) { s.offset = k / st.length; });
+      st.push(VC.Paint.stop(1, VC.Color.css(st[st.length - 1].color)));
+      setPaintProp(which, p);
+    });
+    on('[data-stopdel]', 'click', function (i) {
+      var which = i.getAttribute('data-stopdel'), p = VC.clone(currentPaint(which)), st = p.gradient.stops;
+      st.pop(); st[st.length - 1].offset = 1; setPaintProp(which, p);
+    });
+    on('[data-gangle]', 'change', function (i) {
+      var which = i.getAttribute('data-gangle'), p = VC.clone(currentPaint(which)); p.angle = +i.value || 0; delete p.geom; setPaintProp(which, p);
+    });
+    function strokeItems(fn) {
+      var ts = paintTargets(); if (!ts.length) return;
+      pushUndo();
+      ts.forEach(function (t) {
+        if (t.kind.type === 'text') { t.kind.runs.forEach(function (r) { fn(null, r.style); }); return; }
+        fn(VC.Appearance.strokeItem(t, true));
+      });
+      changed();
+    }
+    on('[data-sw]', 'change', function (i) {
+      var w = Math.max(0, +i.value || 0);
+      if (noSel) { S.defWidth = w; return; }
+      strokeItems(function (it, st) { if (it) it.width = w; else st.stroke_width = w; });
+    });
+    on('[data-defw]', 'change', function (i) { S.defWidth = Math.max(0, +i.value || 0); });
+    on('[data-sdash]', 'change', function (i) {
+      var pat = i.value.trim().split(/[\s,]+/).map(parseFloat).filter(function (v) { return isFinite(v) && v >= 0; });
+      strokeItems(function (it) { if (!it) return; if (pat.length) it.dash = { pattern: pat, offset: 0, align_corners: false }; else delete it.dash; });
+    });
+    on('[data-scap]', 'change', function (i) { strokeItems(function (it) { if (!it) return; if (i.value === 'Butt') delete it.cap; else it.cap = i.value; }); });
+    on('[data-sjoin]', 'change', function (i) { strokeItems(function (it) { if (!it) return; if (i.value === 'Miter') delete it.join; else it.join = i.value; }); });
+    on('[data-sarrow]', 'change', function (i) {
+      strokeItems(function (it) {
+        if (!it) return;
+        delete it.start_arrow; delete it.end_arrow;
+        if (i.value === 'start' || i.value === 'both') it.start_arrow = 'Triangle';
+        if (i.value === 'end' || i.value === 'both') it.end_arrow = 'Triangle';
+      });
+    });
+    on('[data-abw]', 'change', function (i) { var ab = S.root.document.artboards[S.artboard]; var v = +i.value; if (v > 0) { pushUndo(); ab.rect.x1 = ab.rect.x0 + v; changed(); } });
+    on('[data-abh]', 'change', function (i) { var ab = S.root.document.artboards[S.artboard]; var v = +i.value; if (v > 0) { pushUndo(); ab.rect.y1 = ab.rect.y0 + v; changed(); } });
+    on('[data-rr]', 'change', function (i) { S.rectRadius = Math.max(0, +i.value || 0); });
+    on('[data-sides]', 'change', function (i) { S.polySides = VC.clamp(Math.round(+i.value) || 6, 3, 64); });
+    on('[data-pts]', 'change', function (i) { S.starPoints = VC.clamp(Math.round(+i.value) || 5, 3, 64); });
+    on('[data-ratio]', 'change', function (i) { S.starRatio = VC.clamp(+i.value || 0.5, 0.05, 1); });
+    on('[data-bsteps]', 'change', function (i) { S.blendSteps = VC.clamp(Math.round(+i.value) || 8, 1, 256); });
+    on('[data-tsize]', 'change', function (i) { S.textSize = Math.max(1, +i.value || 24); });
+    on('[data-scalestrokes]', 'change', function (i) { S.scaleStrokes = i.checked; });
+    on('[data-name]', 'change', function (i) { var n = nodeOf(S.sel[0]); pushUndo(); if (i.value) n.name = i.value; else delete n.name; changed(); });
+    on('[data-geo]', 'change', function (i) {
+      var b = boundsOf(S.sel); if (!b) return;
+      var k = i.getAttribute('data-geo'), v = +i.value; if (!isFinite(v)) return;
+      var lock = $('[data-lockratio]', el) && $('[data-lockratio]', el).checked;
+      var M;
+      if (k === 'x') M = A.translate(v - b.x, 0);
+      else if (k === 'y') M = A.translate(0, v - b.y);
+      else if (k === 'w') { if (v <= 0 || !b.w) return; var s = v / b.w; M = A.scaleAt(s, lock ? s : 1, b.x, b.y); }
+      else { if (v <= 0 || !b.h) return; var s2 = v / b.h; M = A.scaleAt(lock ? s2 : 1, s2, b.x, b.y); }
+      pushUndo(); S.sel.forEach(function (id) { VC.Xform.node(nodeOf(id), M, { scaleStrokes: S.scaleStrokes }); }); changed();
+    });
+    on('[data-rot]', 'change', function (i) {
+      var deg = +i.value; if (!deg) return;
+      transformSel(function (cx, cy) { return A.rotateAt(-deg, cx, cy); });
+    });
+    on('[data-opacity]', 'input', function (i) {
+      if (!i._u) { pushUndo(); i._u = true; }
+      var v = (+i.value) / 100;
+      S.sel.forEach(function (id) { var n = nodeOf(id); if (v >= 1) delete n.opacity; else n.opacity = v; });
+      i.nextElementSibling.textContent = i.value + '%';
+      renderContent(); drawOverlay();
+    });
+    on('[data-opacity]', 'change', function () { changed(); });
+    on('[data-blend]', 'change', function (i) { pushUndo(); S.sel.forEach(function (id) { var n = nodeOf(id); if (i.value === 'Normal') delete n.blend; else n.blend = i.value; }); changed(); });
+    function textEdit(fn) { pushUndo(); paintTargets().filter(function (t) { return t.kind.type === 'text'; }).forEach(fn); changed(); }
+    on('[data-ttext]', 'change', function (i) { textEdit(function (t) { var st = (t.kind.runs[0] || {}).style || textStyleDefault(); t.kind.runs = [{ text: i.value, style: st }]; }); });
+    on('[data-tfont]', 'change', function (i) { textEdit(function (t) { t.kind.runs.forEach(function (r) { r.style.font_family = i.value; }); }); });
+    on('[data-tstyle]', 'change', function (i) { textEdit(function (t) { t.kind.runs.forEach(function (r) { r.style.font_style = i.value; }); }); });
+    on('[data-tsz]', 'change', function (i) { var v = +i.value; if (v > 0) textEdit(function (t) { t.kind.runs.forEach(function (r) { r.style.size = v; }); }); });
+    on('[data-ttrack]', 'change', function (i) { textEdit(function (t) { t.kind.runs.forEach(function (r) { r.style.tracking = +i.value || 0; }); }); });
+    on('[data-tjust]', 'change', function (i) { textEdit(function (t) { t.kind.para = t.kind.para || {}; t.kind.para.justify = i.value; }); });
+    on('[data-fx]', 'change', function (i) {
+      var id = i.getAttribute('data-fx'), defaults = {
+        'stylize.dropShadow': { mode: 'multiply', opacity: 75, x: 7, y: 7, blur: 5, shade: 'color', color: '#000000', darkness: 100 },
+        'stylize.outerGlow': { mode: 'screen', opacity: 75, blur: 5, color: '#ffff00' }, 'blur.gaussian': { radius: 5 } };
+      pushUndo();
+      S.sel.forEach(function (sid) {
+        var n = nodeOf(sid); n.appearance = n.appearance || { items: [] };
+        var list = n.appearance.effects = n.appearance.effects || [];
+        var e = list.filter(function (x) { return x.id === id; })[0];
+        if (i.checked) { if (e) e.visible = true; else list.push({ id: id, params: VC.clone(defaults[id]), visible: true }); }
+        else n.appearance.effects = list.filter(function (x) { return x.id !== id; });
+        if (!n.appearance.effects.length) delete n.appearance.effects;
+        if (!n.appearance.items.length && !n.appearance.effects) delete n.appearance;
+      });
+      changed();
+    });
+    function fxSet(id, key, val) {
+      pushUndo();
+      S.sel.forEach(function (sid) { var n = nodeOf(sid); var e = ((n.appearance || {}).effects || []).filter(function (x) { return x.id === id; })[0]; if (e) { e.params = e.params || {}; e.params[key] = val; } });
+      changed();
+    }
+    on('[data-fxp]', 'change', function (i) { var p = i.getAttribute('data-fxp').split(':'); fxSet(p[0], p[1], +i.value || 0); });
+    on('[data-fxc]', 'change', function (i) { fxSet(i.getAttribute('data-fxc'), 'color', i.value); });
+    on('[data-blendsteps]', 'change', function (i) { var n = nodeOf(S.sel[0]); pushUndo(); n.kind.spec = n.kind.spec || {}; n.kind.spec.spacing = { steps: VC.clamp(Math.round(+i.value) || 8, 1, 256) }; changed(); });
+    on('[data-repeatn]', 'change', function (i) { var n = nodeOf(S.sel[0]); pushUndo(); n.kind.kind.instances = VC.clamp(Math.round(+i.value) || 6, 1, 200); changed(); });
+    on('[data-rule]', 'change', function (i) { var n = nodeOf(S.sel[0]); pushUndo(); n.kind.rule = i.value; changed(); });
+  }
+
+  /* ================================================================ context bar */
+  $('#contextBar').innerHTML = '<button data-cmd="duplicate">複製</button><button data-cmd="group">グループ</button><button data-cmd="ungroup">解除</button>' +
+    '<button data-cmd="bringToFront">最前面</button><button data-cmd="sendToBack">最背面</button><button data-cmd="flipH">反転</button><button data-cmd="delete">削除</button>';
+
+  /* ================================================================ keyboard */
+  document.addEventListener('keydown', function (e) {
+    var tag = (e.target.tagName || '').toLowerCase(), itype = (e.target.type || '').toLowerCase();
+    if (tag === 'textarea' || tag === 'select' || (tag === 'input' && !/^(checkbox|radio|range|color|file|button)$/.test(itype))) return;
+    if (tag === 'input' && e.target.blur && !e.ctrlKey && !e.metaKey && (e.key === ' ' || e.key.indexOf('Arrow') === 0)) e.target.blur();
+    if (!$('#modal').classList.contains('hidden')) { if (e.key === 'Escape') closeModal(); return; }
+    var mod = e.ctrlKey || e.metaKey, k = e.key, kl = k.length === 1 ? k.toLowerCase() : k;
+    if (k === ' ' && !spaceDown) { spaceDown = true; canvas.classList.add('cursor-hand'); e.preventDefault(); return; }
+    var handled = true;
+    if (mod) {
+      if (kl === 'z' && !e.shiftKey) undo();
+      else if ((kl === 'z' && e.shiftKey) || kl === 'y' && !e.shiftKey && false) redo();
+      else if (kl === 'y') C.toggleOutline();
+      else if (kl === 's' && e.shiftKey) C.saveAs();
+      else if (kl === 's') C.save();
+      else if (kl === 'o') C.open();
+      else if (kl === 'c') C.copy();
+      else if (kl === 'x') C.cut();
+      else if (kl === 'v') C.paste();
+      else if (kl === 'd') C.duplicate();
+      else if (kl === 'a' && e.shiftKey) C.deselect();
+      else if (kl === 'a') C.selectAll();
+      else if (kl === 'g' && e.shiftKey) C.ungroup();
+      else if (kl === 'g') C.group();
+      else if (kl === 'b' && e.altKey) C.blend();
+      else if (k === '7' || e.code === 'Digit7') { if (e.altKey) C.ungroup(); else C.clipMask(); }
+      else if (k === '8' || e.code === 'Digit8') { if (e.altKey) C.releaseCompound(); else C.compound(); }
+      else if (e.code === 'BracketRight') { if (e.shiftKey) C.bringToFront(); else C.bringForward(); }
+      else if (e.code === 'BracketLeft') { if (e.shiftKey) C.sendToBack(); else C.sendBackward(); }
+      else if (e.code === 'Digit2') { if (e.altKey) C.unlockAll(); else C.lock(); }
+      else if (e.code === 'Digit3') { if (e.altKey) C.showAll(); else C.hide(); }
+      else if (k === '0' || e.code === 'Digit0') { if (e.altKey) C.zoomFitAll(); else C.zoomFit(); }
+      else if (k === '1' || e.code === 'Digit1') C.zoom100();
+      else if (k === '=' || k === '+' || e.code === 'Equal' || e.code === 'Semicolon') C.zoomIn();
+      else if (k === '-' || e.code === 'Minus') C.zoomOut();
+      else if (e.code === 'Quote') { if (e.shiftKey) C.toggleSnap(); else C.toggleGrid(); }
+      else handled = false;
+    } else if (e.altKey && kl === 'n') C.new();
+    else if (k === 'Delete' || k === 'Backspace') C.delete();
+    else if (k === 'Escape') {
+      if (S.pen) finishPen();
+      else if (S.isolate != null) { S.isolate = null; S.sel = []; selectionChanged(); }
+      else { S.sel = []; S.anchors = []; selectionChanged(); }
+    }
+    else if (k === 'Enter') { if (S.pen) finishPen(); else handled = false; }
+    else if (k.indexOf('Arrow') === 0) {
+      var d = e.shiftKey ? 10 : 1, dx = k === 'ArrowLeft' ? -d : k === 'ArrowRight' ? d : 0, dy = k === 'ArrowUp' ? -d : k === 'ArrowDown' ? d : 0;
+      if (S.tool === 'direct' && S.anchors.length) {
+        pushUndo();
+        S.anchors.forEach(function (a) { var n = nodeOf(a.id); delete n.kind.live; var an = n.kind.path.subpaths[a.si].anchors[a.ai]; ['p', 'in', 'out'].forEach(function (q) { if (an[q]) an[q] = [an[q][0] + dx, an[q][1] + dy]; }); });
+        changed();
+      } else if (S.sel.length) { pushUndo(); S.sel.forEach(function (id) { VC.Xform.node(nodeOf(id), A.translate(dx, dy)); }); changed(); }
+    }
+    else if (e.shiftKey && kl === 'x') swapWells();
+    else if (e.shiftKey && kl === 'm') setTool('polygon');
+    else if (e.shiftKey && kl === 's') setTool('star');
+    else if (e.shiftKey) handled = false;
+    else if (kl === 'x') { S.fillActive = !S.fillActive; syncWells(); }
+    else if (kl === 'd') defaultWells();
+    else if (k === '/') setPaint(S.fillActive ? 'fill' : 'stroke', VC.Paint.none());
+    else {
+      var tools = { v: 'select', a: 'direct', p: 'pen', n: 'pencil', '\\': 'line', m: 'rect', l: 'ellipse', t: 'text', i: 'eyedropper', h: 'hand', z: 'zoom' };
+      if (tools[kl]) setTool(tools[kl]); else handled = false;
+    }
+    if (handled) e.preventDefault();
+  });
+  document.addEventListener('keyup', function (e) {
+    if (e.key === ' ') { spaceDown = false; canvas.classList.remove('cursor-hand'); if (S.tool === 'hand') canvas.classList.add('cursor-hand'); }
+    if (e.key === 'Alt') canvas.classList.remove('alt');
+  });
+  window.addEventListener('beforeunload', function (e) { if (S.dirty) { e.preventDefault(); e.returnValue = ''; } });
+  window.addEventListener('resize', function () { applyView(); });
+
+  /* ================================================================ start */
+  try { if (localStorage.getItem('vcweb.theme') === 'light') document.body.classList.add('light'); } catch (e) { }
+  var initialId = document.body.getAttribute('data-file-id');
+  var draft = null;
+  try { draft = JSON.parse(localStorage.getItem('vcweb.draft') || 'null'); } catch (e) { }
+  if (initialId) {
+    loadRoot(VC.Doc.create(800, 600, 'Untitled'), null, 'Untitled.vectorcraft');
+    openFile(initialId);
+  } else if (draft && draft.root) {
+    try {
+      loadRoot(draft.root, draft.fileId, draft.fileName);
+      setDirty(true);
+      toast('前回の未保存の作業を復元しました');
+    } catch (e) { loadRoot(VC.Doc.create(800, 600, 'Untitled'), null, 'Untitled.vectorcraft'); }
+  } else {
+    loadRoot(VC.Doc.create(800, 600, 'Untitled'), null, 'Untitled.vectorcraft');
+  }
+  setTool('select');
+  syncWells();
+
+  // for debugging / automation
+  window.VCEditor = { state: S, commands: C, setTool: setTool, loadRoot: loadRoot, refresh: function () { changed(true); } };
+})();
+</script>

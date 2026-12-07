@@ -1,0 +1,487 @@
+<script>
+/*
+ * VectorCraft Web — renders a `.vectorcraft` document to SVG markup.
+ *
+ * Supported: paths (fills / strokes / gradients / dashes / caps / joins), groups, clip groups,
+ * compound paths, point text, blends (interpolated steps), radial repeats, gradient meshes
+ * (approximated by bilinear patches), envelopes (content drawn unwarped), node opacity & blend
+ * modes and the Drop Shadow / Outer Glow / Gaussian Blur effects.
+ */
+var VC = window.VC || (window.VC = {});
+
+VC.Render = (function () {
+  var BLEND_CSS = { Normal: 'normal', Darken: 'darken', Multiply: 'multiply', ColorBurn: 'color-burn', Lighten: 'lighten',
+    Screen: 'screen', ColorDodge: 'color-dodge', Overlay: 'overlay', SoftLight: 'soft-light', HardLight: 'hard-light',
+    Difference: 'difference', Exclusion: 'exclusion', Hue: 'hue', Saturation: 'saturation', Color: 'color', Luminosity: 'luminosity' };
+
+  function esc(s) {
+    return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  }
+
+  function blendCss(mode) {
+    if (!mode) return null;
+    if (BLEND_CSS[mode]) return BLEND_CSS[mode];
+    var k = String(mode).replace(/([a-z])([A-Z])/g, '$1-$2').toLowerCase();
+    return k === 'normal' ? null : k;
+  }
+
+  /** Render context: collects <defs> and hands out unique ids. */
+  function Ctx(opts) {
+    this.defs = [];
+    this.n = 0;
+    this.opts = opts || {};
+    this.prefix = this.opts.prefix || 'vc';
+  }
+  Ctx.prototype.id = function (kind) { return this.prefix + '-' + kind + '-' + (++this.n); };
+
+  /* ---------------------------------------------------------------- bounds (geometric, for gradients) */
+  function nodeBounds(n) {
+    var k = n.kind || {};
+    if (k.type === 'path') return VC.Geo.pathBounds(k.path);
+    if (k.type === 'text') {
+      var sz = textSize(k), xf = k.xf || VC.Aff.I();
+      var w = approxTextWidth(k);
+      var p0 = VC.Aff.apply(xf, [0, -sz]), p1 = VC.Aff.apply(xf, [w, sz * 0.25]);
+      return { x: Math.min(p0[0], p1[0]), y: Math.min(p0[1], p1[1]), w: Math.abs(p1[0] - p0[0]), h: Math.abs(p1[1] - p0[1]) };
+    }
+    if (k.type === 'mesh') {
+      var b = VC.Geo.emptyBounds();
+      (k.points || []).forEach(function (q) { VC.Geo.addPoint(b, [q.p.x, q.p.y]); });
+      return VC.Geo.finishBounds(b);
+    }
+    var ch = VC.Doc.children(n), r = null;
+    if (ch) ch.forEach(function (c) { r = VC.Geo.union(r, nodeBounds(c)); });
+    return r;
+  }
+  function textSize(k) { var r = (k.runs || [])[0]; return r && r.style && r.style.size || 12; }
+  function approxTextWidth(k) {
+    var lines = (k.runs || []).map(function (r) { return r.text; }).join('').split('\n');
+    var sz = textSize(k), max = 0;
+    lines.forEach(function (l) { max = Math.max(max, l.length); });
+    return max * sz * 0.55;
+  }
+
+  /* ---------------------------------------------------------------- paints */
+  function paintRef(ctx, paint, bounds) {
+    if (!paint || paint.type === 'none') return 'none';
+    if (paint.type === 'solid') return VC.Color.css(paint.color);
+    if (paint.type === 'gradient' && paint.gradient) return gradientRef(ctx, paint, bounds);
+    if (paint.type === 'pattern') return '#888888';
+    return 'none';
+  }
+
+  function stopsMarkup(g) {
+    var stops = (g.stops || []).slice().sort(function (a, b) { return a.offset - b.offset; });
+    return stops.map(function (s) {
+      var op = s.opacity == null ? 1 : s.opacity;
+      return '<stop offset="' + VC.num(s.offset) + '" stop-color="' + VC.Color.css(s.color) + '"' +
+        (op < 1 ? ' stop-opacity="' + VC.num(op) + '"' : '') + '/>';
+    }).join('');
+  }
+
+  function gradientRef(ctx, paint, b) {
+    var g = paint.gradient, id = ctx.id('grad');
+    b = b || { x: 0, y: 0, w: 1, h: 1 };
+    var cx = b.x + b.w / 2, cy = b.y + b.h / 2;
+    if (g.kind === 'Radial') {
+      var r, fx = cx, fy = cy;
+      if (paint.geom && paint.geom.start && paint.geom.end) {
+        cx = paint.geom.start.x; cy = paint.geom.start.y;
+        r = Math.hypot(paint.geom.end.x - cx, paint.geom.end.y - cy);
+        fx = cx; fy = cy;
+      } else {
+        r = Math.max(b.w, b.h) / 2;
+      }
+      var asp = paint.geom && paint.geom.aspect && paint.geom.aspect !== 1 ? paint.geom.aspect : 1;
+      var tf = asp !== 1 ? ' gradientTransform="' + VC.Aff.toSvg(VC.Aff.scaleAt(1, asp, cx, cy)) + '"' : '';
+      ctx.defs.push('<radialGradient id="' + id + '" cx="' + VC.num(cx) + '" cy="' + VC.num(cy) + '" r="' + VC.num(r || 1) +
+        '" fx="' + VC.num(fx) + '" fy="' + VC.num(fy) + '" gradientUnits="userSpaceOnUse"' + tf + '>' + stopsMarkup(g) + '</radialGradient>');
+    } else {
+      var x1, y1, x2, y2;
+      if (paint.geom && paint.geom.start && paint.geom.end) {
+        x1 = paint.geom.start.x; y1 = paint.geom.start.y; x2 = paint.geom.end.x; y2 = paint.geom.end.y;
+      } else {
+        // angle: counter-clockwise degrees with y up, through the bounds' centre, spanning them
+        var a = (paint.angle || 0) * Math.PI / 180, dx = Math.cos(a), dy = -Math.sin(a);
+        var half = (Math.abs(b.w * dx) + Math.abs(b.h * dy)) / 2;
+        x1 = cx - dx * half; y1 = cy - dy * half; x2 = cx + dx * half; y2 = cy + dy * half;
+      }
+      ctx.defs.push('<linearGradient id="' + id + '" x1="' + VC.num(x1) + '" y1="' + VC.num(y1) + '" x2="' + VC.num(x2) +
+        '" y2="' + VC.num(y2) + '" gradientUnits="userSpaceOnUse">' + stopsMarkup(g) + '</linearGradient>');
+    }
+    return 'url(#' + id + ')';
+  }
+
+  function strokeAttrs(ctx, it, bounds) {
+    var s = ' stroke="' + paintRef(ctx, it.paint, bounds) + '" stroke-width="' + VC.num(it.width == null ? 1 : it.width) + '"';
+    if (it.cap && it.cap !== 'Butt') s += ' stroke-linecap="' + it.cap.toLowerCase() + '"';
+    if (it.join && it.join !== 'Miter') s += ' stroke-linejoin="' + it.join.toLowerCase() + '"';
+    if (it.miter_limit != null && it.miter_limit !== 10) s += ' stroke-miterlimit="' + VC.num(it.miter_limit) + '"';
+    if (it.dash && it.dash.pattern && it.dash.pattern.length) {
+      s += ' stroke-dasharray="' + it.dash.pattern.map(VC.num).join(' ') + '"';
+      if (it.dash.offset) s += ' stroke-dashoffset="' + VC.num(it.dash.offset) + '"';
+    }
+    if (it.opacity != null && it.opacity < 1) s += ' stroke-opacity="' + VC.num(it.opacity) + '"';
+    if (it.start_arrow || it.end_arrow) {
+      var col = VC.Paint.css(it.paint);
+      if (it.start_arrow) s += ' marker-start="url(#' + arrowMarker(ctx, col, true) + ')"';
+      if (it.end_arrow) s += ' marker-end="url(#' + arrowMarker(ctx, col, false) + ')"';
+    }
+    return s;
+  }
+
+  function arrowMarker(ctx, color, start) {
+    var id = ctx.id('arrow');
+    ctx.defs.push('<marker id="' + id + '" viewBox="0 0 10 10" refX="' + (start ? 1 : 9) + '" refY="5" markerWidth="5" markerHeight="5" orient="' +
+      (start ? 'auto-start-reverse' : 'auto') + '"><path d="M0 0L10 5L0 10z" fill="' + color + '"/></marker>');
+    return id;
+  }
+
+  /* ---------------------------------------------------------------- effects */
+  function effectsFilter(ctx, effects) {
+    var list = (effects || []).filter(function (e) { return e && e.visible !== false; });
+    if (!list.length) return '';
+    var parts = [], merges = [], k = 0, under = [];
+    list.forEach(function (e) {
+      var p = e.params || {};
+      var op = (p.opacity == null ? 75 : p.opacity) / 100;
+      if (e.id === 'stylize.dropShadow') {
+        var r = 'ds' + (k++);
+        parts.push('<feGaussianBlur in="SourceAlpha" stdDeviation="' + VC.num((p.blur == null ? 5 : p.blur) / 2) + '"/>' +
+          '<feOffset dx="' + VC.num(p.x == null ? 7 : p.x) + '" dy="' + VC.num(p.y == null ? 7 : p.y) + '" result="' + r + 'o"/>' +
+          '<feFlood flood-color="' + (p.color || '#000000') + '" flood-opacity="' + VC.num(op) + '"/>' +
+          '<feComposite in2="' + r + 'o" operator="in" result="' + r + '"/>');
+        under.push(r);
+      } else if (e.id === 'stylize.outerGlow') {
+        var g = 'og' + (k++);
+        parts.push('<feMorphology in="SourceAlpha" operator="dilate" radius="' + VC.num((p.blur == null ? 5 : p.blur) * 0.15) + '" result="' + g + 'd"/>' +
+          '<feGaussianBlur in="' + g + 'd" stdDeviation="' + VC.num((p.blur == null ? 5 : p.blur) / 2) + '" result="' + g + 'b"/>' +
+          '<feFlood flood-color="' + (p.color || '#ffff00') + '" flood-opacity="' + VC.num(op) + '"/>' +
+          '<feComposite in2="' + g + 'b" operator="in" result="' + g + '"/>');
+        under.push(g);
+      } else if (e.id === 'blur.gaussian' || e.id === 'stylize.feather') {
+        parts.push('<feGaussianBlur in="SourceGraphic" stdDeviation="' + VC.num((p.radius == null ? 5 : p.radius) / 2) + '" result="blurred"/>');
+        merges.blur = true;
+      }
+    });
+    if (!parts.length) return '';
+    var id = ctx.id('fx');
+    var merge = '<feMerge>' + under.map(function (r) { return '<feMergeNode in="' + r + '"/>'; }).join('') +
+      '<feMergeNode in="' + (merges.blur ? 'blurred' : 'SourceGraphic') + '"/></feMerge>';
+    ctx.defs.push('<filter id="' + id + '" x="-50%" y="-50%" width="200%" height="200%" color-interpolation-filters="sRGB">' + parts.join('') + merge + '</filter>');
+    return id;
+  }
+
+  /* ---------------------------------------------------------------- nodes */
+  function wrapAttrs(ctx, n, extraStyle) {
+    var a = '';
+    if (ctx.opts.ids && typeof n.id === 'number') a += ' data-id="' + n.id + '"';
+    if (ctx.opts.forExport && n.name) a += ' id="' + esc(String(n.name).replace(/\s+/g, '_')) + '"';
+    if (n.opacity != null && n.opacity < 1) a += ' opacity="' + VC.num(n.opacity) + '"';
+    var style = '';
+    var bm = blendCss(n.blend);
+    if (bm && bm !== 'normal') style += 'mix-blend-mode:' + bm + ';';
+    if (n.blend && n.isolate) style += 'isolation:isolate;';
+    if (extraStyle) style += extraStyle;
+    if (style) a += ' style="' + style + '"';
+    var fx = n.appearance && n.appearance.effects && !ctx.opts.noEffects ? effectsFilter(ctx, n.appearance.effects) : '';
+    if (fx) a += ' filter="url(#' + fx + ')"';
+    if (ctx.opts.ids && n.locked) a += ' data-locked="1"';
+    return a;
+  }
+
+  /** Draws geometry `d` with the node's appearance items (bottom to top). */
+  function paintGeometry(ctx, n, d, bounds, fillRule, fallbackAppearance) {
+    var ap = (n.appearance && n.appearance.items && n.appearance.items.length) ? n.appearance : fallbackAppearance;
+    var items = ap && ap.items ? ap.items.filter(function (it) { return it.visible !== false; }) : [];
+    var fr = fillRule ? ' fill-rule="' + fillRule + '"' : '';
+    if (!items.length) return '<path d="' + d + '" fill="none" stroke="none"' + fr + '/>';
+    // common case: one fill and one stroke → one element
+    var fills = items.filter(function (i) { return i.kind === 'fill'; }), strokes = items.filter(function (i) { return i.kind === 'stroke'; });
+    if (fills.length <= 1 && strokes.length <= 1 && (!fills[0] || !fills[0].blend) && (!strokes[0] || !strokes[0].blend) &&
+        (!fills.length || !strokes.length || items.indexOf(fills[0]) < items.indexOf(strokes[0]))) {
+      var f = fills[0], s = strokes[0];
+      var attr = ' fill="' + (f ? paintRef(ctx, f.paint, bounds) : 'none') + '"' + fr;
+      if (f && f.opacity != null && f.opacity < 1) attr += ' fill-opacity="' + VC.num(f.opacity) + '"';
+      if (s && s.paint && s.paint.type !== 'none' && s.width > 0) attr += strokeAttrs(ctx, s, bounds);
+      return '<path d="' + d + '"' + attr + '/>';
+    }
+    return items.map(function (it) {
+      var st = it.blend && blendCss(it.blend) ? ' style="mix-blend-mode:' + blendCss(it.blend) + '"' : '';
+      if (it.kind === 'fill') {
+        return '<path d="' + d + '" fill="' + paintRef(ctx, it.paint, bounds) + '"' + fr +
+          (it.opacity != null && it.opacity < 1 ? ' fill-opacity="' + VC.num(it.opacity) + '"' : '') + ' stroke="none"' + st + '/>';
+      }
+      if (!it.paint || it.paint.type === 'none' || !(it.width > 0)) return '';
+      return '<path d="' + d + '" fill="none"' + strokeAttrs(ctx, it, bounds) + st + '/>';
+    }).join('');
+  }
+
+  function renderPath(ctx, n, inherited) {
+    var d = VC.Geo.pathD(n.kind.path);
+    if (n.kind.guide) { // guides made from paths: shown while editing, never exported
+      return ctx.opts.ids ? '<g' + wrapAttrs(ctx, n) + '><path d="' + d + '" fill="none" stroke="#00c8ff" stroke-width="1" vector-effect="non-scaling-stroke"/></g>' : '';
+    }
+    var b = VC.Geo.pathBounds(n.kind.path);
+    return '<g' + wrapAttrs(ctx, n) + '>' + paintGeometry(ctx, n, d, b, n.kind.rule === 'EvenOdd' ? 'evenodd' : null, inherited) + '</g>';
+  }
+
+  function compoundD(n) {
+    var parts = [];
+    (VC.Doc.children(n) || []).forEach(function (c) {
+      if (c.kind && c.kind.type === 'path') parts.push(VC.Geo.pathD(c.kind.path));
+      else if (c.kind && c.kind.type === 'compound') parts.push(compoundD(c));
+      else if (c.kind && c.kind.type === 'group') parts.push(compoundD(c));
+    });
+    return parts.join(' ');
+  }
+
+  function renderCompound(ctx, n) {
+    var d = compoundD(n);
+    var b = nodeBounds(n);
+    var ch = VC.Doc.children(n) || [];
+    var fallback = ch[0] && ch[0].appearance;
+    var rule = n.kind.rule === 'EvenOdd' ? 'evenodd' : 'nonzero';
+    return '<g' + wrapAttrs(ctx, n) + '>' + paintGeometry(ctx, n, d, b, rule, fallback) + '</g>';
+  }
+
+  function textStyle(st) {
+    st = st || {};
+    var fam = st.font_family || 'Source Sans 3';
+    var fs = String(st.font_style || 'Regular');
+    var weight = /black|heavy/i.test(fs) ? 900 : /extra ?bold/i.test(fs) ? 800 : /semi ?bold|demi/i.test(fs) ? 600 :
+      /bold/i.test(fs) ? 700 : /medium/i.test(fs) ? 500 : /light/i.test(fs) ? 300 : /thin/i.test(fs) ? 200 : 400;
+    var italic = /italic|oblique/i.test(fs);
+    return { family: fam, weight: weight, italic: italic, size: st.size || 12 };
+  }
+
+  function renderText(ctx, n) {
+    var k = n.kind;
+    var runs = k.runs || [];
+    var para = k.para || {};
+    var anchor = { Center: 'middle', Right: 'end' }[para.justify] || 'start';
+    var first = (runs[0] && runs[0].style) || {};
+    var base = textStyle(first);
+    var lead = first.leading || base.size * 1.2;
+    // split runs into lines
+    var lines = [[]];
+    runs.forEach(function (r) {
+      var parts = String(r.text || '').split(/\r?\n|\u2029|\r/);
+      parts.forEach(function (t, i) {
+        if (i > 0) lines.push([]);
+        if (t.length) lines[lines.length - 1].push({ text: t, style: r.style || {} });
+      });
+    });
+    var body = '';
+    lines.forEach(function (line, li) {
+      var spans = line.map(function (seg) {
+        var st = seg.style, ts = textStyle(st);
+        var text = st.all_caps ? seg.text.toUpperCase() : seg.text;
+        var a = ' font-family="' + esc(ts.family) + ', \'Noto Sans JP\', sans-serif" font-size="' + VC.num(ts.size) + '"';
+        if (ts.weight !== 400) a += ' font-weight="' + ts.weight + '"';
+        if (ts.italic) a += ' font-style="italic"';
+        if (st.tracking) a += ' letter-spacing="' + VC.num(st.tracking / 1000 * ts.size) + '"';
+        if (st.baseline_shift) a += ' baseline-shift="' + VC.num(st.baseline_shift) + '"';
+        var fill = st.fill ? paintRef(ctx, st.fill, nodeBounds(n)) : '#000000';
+        a += ' fill="' + fill + '"';
+        if (st.stroke && st.stroke.type !== 'none' && st.stroke_width > 0) {
+          a += ' stroke="' + paintRef(ctx, st.stroke, null) + '" stroke-width="' + VC.num(st.stroke_width) + '" paint-order="stroke"';
+        }
+        var deco = [];
+        if (st.underline) deco.push('underline');
+        if (st.strikethrough) deco.push('line-through');
+        if (deco.length) a += ' text-decoration="' + deco.join(' ') + '"';
+        return '<tspan' + a + '>' + esc(text) + '</tspan>';
+      }).join('');
+      body += '<tspan x="0" y="' + VC.num(li * lead) + '">' + (spans || ' ') + '</tspan>';
+    });
+    var xf = k.xf || VC.Aff.I();
+    var hs = first.h_scale && first.h_scale !== 100 ? first.h_scale / 100 : 1;
+    var vs = first.v_scale && first.v_scale !== 100 ? first.v_scale / 100 : 1;
+    if (hs !== 1 || vs !== 1) xf = VC.Aff.mul(xf, [hs, 0, 0, vs, 0, 0]);
+    // appearance on the text object itself (fills / strokes on top of the characters) is rare; effects apply
+    return '<g' + wrapAttrs(ctx, n) + '><text transform="' + VC.Aff.toSvg(xf) + '" text-anchor="' + anchor + '" xml:space="preserve">' + body + '</text></g>';
+  }
+
+  function renderGroup(ctx, n) {
+    var ch = VC.Doc.children(n) || [];
+    var k = n.kind;
+    if (k.clip && ch.length) {
+      // the clipping path is the child marked `clipping` (else the first, as Illustrator does)
+      var clipIdx = 0;
+      for (var i = 0; i < ch.length; i++) if (ch[i].kind && ch[i].kind.clipping) { clipIdx = i; break; }
+      var clipNode = ch[clipIdx];
+      var id = ctx.id('clip');
+      var d = clipNode.kind.type === 'path' ? VC.Geo.pathD(clipNode.kind.path) : compoundD(clipNode);
+      var rule = clipNode.kind.rule === 'EvenOdd' ? 'evenodd' : 'nonzero';
+      ctx.defs.push('<clipPath id="' + id + '" clipPathUnits="userSpaceOnUse"><path d="' + d + '" clip-rule="' + rule + '"/></clipPath>');
+      var inner = ch.map(function (c, j) {
+        if (j === clipIdx) {
+          // the clip path may itself carry a stroke / fill (Illustrator lets you paint it)
+          var ap = c.appearance && c.appearance.items || [];
+          var painted = ap.some(function (it) { return it.paint && it.paint.type !== 'none' && (it.kind === 'fill' || it.width > 0); });
+          return painted ? renderNode(ctx, c) : (ctx.opts.ids ? '<g data-id="' + c.id + '"><path d="' + d + '" fill="none" stroke="none"/></g>' : '');
+        }
+        return renderNode(ctx, c);
+      }).join('');
+      return '<g' + wrapAttrs(ctx, n) + '><g clip-path="url(#' + id + ')">' + inner + '</g></g>';
+    }
+    return '<g' + wrapAttrs(ctx, n) + '>' + ch.map(function (c) { return renderNode(ctx, c); }).join('') + '</g>';
+  }
+
+  /* ----- blends: interpolate between consecutive key objects */
+  function singlePath(n) { return n && n.kind && n.kind.type === 'path' ? n : null; }
+  function lerpPt(a, b, t) { return [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]; }
+  function lerpPaint(pa, pb, t) {
+    if (!pa || !pb) return t < 0.5 ? pa : pb;
+    if (pa.type === 'solid' && pb.type === 'solid') return { type: 'solid', color: VC.Color.lerp(pa.color, pb.color, t) };
+    if (pa.type === 'none' && pb.type === 'none') return pa;
+    return t < 0.5 ? pa : pb;
+  }
+  function lerpAppearance(aa, ab, t) {
+    var ia = aa && aa.items || [], ib = ab && ab.items || [];
+    var items = [];
+    for (var i = 0; i < Math.max(ia.length, ib.length); i++) {
+      var x = ia[i] || ib[i], y = ib[i] || ia[i];
+      var it = { kind: x.kind, paint: lerpPaint(x.paint, y.paint, t) };
+      if (x.kind === 'stroke') it.width = (x.width || 0) + ((y.width || 0) - (x.width || 0)) * t;
+      items.push(it);
+    }
+    return { items: items };
+  }
+  function lerpPathNode(a, b, t) {
+    var sa = a.kind.path.subpaths, sb = b.kind.path.subpaths;
+    if (sa.length !== sb.length) return null;
+    var subs = [];
+    for (var i = 0; i < sa.length; i++) {
+      var A = sa[i].anchors, B = sb[i].anchors;
+      if (A.length !== B.length) return null;
+      subs.push({ closed: sa[i].closed, anchors: A.map(function (x, j) {
+        var y = B[j], o = { p: lerpPt(x.p, y.p, t) };
+        if (x.in || y.in) o.in = lerpPt(x.in || x.p, y.in || y.p, t);
+        if (x.out || y.out) o.out = lerpPt(x.out || x.p, y.out || y.p, t);
+        return o;
+      }) });
+    }
+    return { kind: { type: 'path', path: { subpaths: subs } }, appearance: lerpAppearance(a.appearance, b.appearance, t) };
+  }
+  function renderBlend(ctx, n) {
+    var keys = VC.Doc.children(n) || [];
+    var spec = n.kind.spec || {};
+    var steps = spec.spacing && spec.spacing.steps ? spec.spacing.steps : 16;
+    var sub = new Ctx(ctx.opts); sub.prefix = ctx.prefix + 'b' + (ctx.n++); sub.defs = ctx.defs; sub.opts = Object.assign({}, ctx.opts, { ids: false });
+    var out = '';
+    for (var i = 0; i < keys.length; i++) {
+      out += renderNode(ctx, keys[i]);
+      if (i < keys.length - 1) {
+        var a = singlePath(keys[i]), b = singlePath(keys[i + 1]);
+        if (!a || !b) continue;
+        for (var s = 1; s <= steps; s++) {
+          var m = lerpPathNode(a, b, s / (steps + 1));
+          if (!m) break;
+          out += renderPath(sub, m);
+        }
+      }
+    }
+    return '<g' + wrapAttrs(ctx, n) + '>' + out + '</g>';
+  }
+
+  function renderRepeat(ctx, n) {
+    var src = VC.Doc.children(n) || [];
+    var rk = n.kind.kind || {};
+    var srcMarkup = src.map(function (c) { return renderNode(ctx, c); }).join('');
+    var out = srcMarkup;
+    if (rk.type === 'radial') {
+      var count = rk.instances || 6, c = rk.center || { x: 0, y: 0 };
+      var a0 = rk.startAngle || 0, a1 = rk.endAngle == null ? 360 : rk.endAngle;
+      var sweep = a1 - a0, step = Math.abs(sweep) >= 360 ? sweep / count : sweep / Math.max(1, count - 1);
+      var noIds = Object.assign({}, ctx.opts, { ids: false });
+      var sub = new Ctx(noIds); sub.defs = ctx.defs; sub.prefix = ctx.prefix + 'r' + (ctx.n++);
+      var copy = src.map(function (c2) { return renderNode(sub, c2); }).join('');
+      for (var i = 1; i < count; i++) {
+        out += '<g transform="' + VC.Aff.toSvg(VC.Aff.rotateAt(-i * step, c.x, c.y)) + '">' + copy + '</g>';
+      }
+    } else if (rk.type === 'grid') {
+      var rows = rk.rows || 2, cols = rk.cols || rk.columns || 2, b = nodeBounds({ kind: { type: 'group', children: src } }) || { w: 0, h: 0 };
+      var hs = (rk.hSpacing || 0) + b.w, vs = (rk.vSpacing || 0) + b.h;
+      var sub2 = new Ctx(Object.assign({}, ctx.opts, { ids: false })); sub2.defs = ctx.defs; sub2.prefix = ctx.prefix + 'g' + (ctx.n++);
+      var copy2 = src.map(function (c3) { return renderNode(sub2, c3); }).join('');
+      for (var r = 0; r < rows; r++) for (var q = 0; q < cols; q++) {
+        if (!r && !q) continue;
+        out += '<g transform="translate(' + VC.num(q * hs) + ' ' + VC.num(r * vs) + ')">' + copy2 + '</g>';
+      }
+    }
+    return '<g' + wrapAttrs(ctx, n) + '>' + out + '</g>';
+  }
+
+  function renderMesh(ctx, n) {
+    var k = n.kind, rows = k.rows || 1, cols = k.cols || 1, pts = k.points || [];
+    var W = cols + 1;
+    if (pts.length < (rows + 1) * W) return '<g' + wrapAttrs(ctx, n) + '></g>';
+    var SUB = 4, out = [];
+    function P(r, c) { return pts[r * W + c]; }
+    for (var r = 0; r < rows; r++) for (var c = 0; c < cols; c++) {
+      var q00 = P(r, c), q01 = P(r, c + 1), q10 = P(r + 1, c), q11 = P(r + 1, c + 1);
+      for (var i = 0; i < SUB; i++) for (var j = 0; j < SUB; j++) {
+        var u0 = j / SUB, u1 = (j + 1) / SUB, v0 = i / SUB, v1 = (i + 1) / SUB;
+        var bl = function (u, v) {
+          return [
+            (1 - u) * (1 - v) * q00.p.x + u * (1 - v) * q01.p.x + (1 - u) * v * q10.p.x + u * v * q11.p.x,
+            (1 - u) * (1 - v) * q00.p.y + u * (1 - v) * q01.p.y + (1 - u) * v * q10.p.y + u * v * q11.p.y
+          ];
+        };
+        var um = (u0 + u1) / 2, vm = (v0 + v1) / 2;
+        var cA = VC.Color.rgb(q00.color), cB = VC.Color.rgb(q01.color), cC = VC.Color.rgb(q10.color), cD = VC.Color.rgb(q11.color);
+        var col = [0, 1, 2].map(function (t) { return (1 - um) * (1 - vm) * cA[t] + um * (1 - vm) * cB[t] + (1 - um) * vm * cC[t] + um * vm * cD[t]; });
+        var a = bl(u0, v0), b = bl(u1, v0), cc = bl(u1, v1), d = bl(u0, v1);
+        var hex = VC.Color.toHex(col);
+        out.push('<path d="M' + [a, b, cc, d].map(function (p) { return VC.num(p[0]) + ' ' + VC.num(p[1]); }).join('L') + 'Z" fill="' + hex + '" stroke="' + hex + '" stroke-width="0.6"/>');
+      }
+    }
+    return '<g' + wrapAttrs(ctx, n) + '>' + out.join('') + '</g>';
+  }
+
+  function renderNode(ctx, n) {
+    if (!n || n.visible === false) return '';
+    var t = n.kind && n.kind.type;
+    switch (t) {
+      case 'path': return renderPath(ctx, n);
+      case 'compound': return renderCompound(ctx, n);
+      case 'text': return renderText(ctx, n);
+      case 'group': case 'layer': return renderGroup(ctx, n);
+      case 'blend': return renderBlend(ctx, n);
+      case 'repeat': return renderRepeat(ctx, n);
+      case 'mesh': return renderMesh(ctx, n);
+      case 'envelope':
+        return '<g' + wrapAttrs(ctx, n) + '>' + (n.kind.content || []).map(function (c) { return renderNode(ctx, c); }).join('') + '</g>';
+      default: {
+        var ch = VC.Doc.children(n);
+        if (ch) return '<g' + wrapAttrs(ctx, n) + '>' + ch.map(function (c) { return renderNode(ctx, c); }).join('') + '</g>';
+        return '';
+      }
+    }
+  }
+
+  /** Renders all layers. Returns {defs, body}. */
+  function renderLayers(root, opts) {
+    var ctx = new Ctx(opts);
+    var body = root.document.layers.map(function (l) { return renderNode(ctx, l); }).join('');
+    return { defs: ctx.defs.join(''), body: body };
+  }
+
+  /** A standalone SVG file of one artboard (or the given rect). */
+  function exportSvg(root, rect) {
+    var ab = root.document.artboards[0];
+    rect = rect || { x: ab.rect.x0, y: ab.rect.y0, w: ab.rect.x1 - ab.rect.x0, h: ab.rect.y1 - ab.rect.y0 };
+    var r = renderLayers(root, { forExport: true, prefix: 'vc' });
+    var title = root.document.title ? '<title>' + esc(root.document.title) + '</title>' : '';
+    return '<?xml version="1.0" encoding="UTF-8"?>\n' +
+      '<svg xmlns="http://www.w3.org/2000/svg" width="' + VC.num(rect.w) + '" height="' + VC.num(rect.h) + '" viewBox="' +
+      [rect.x, rect.y, rect.w, rect.h].map(VC.num).join(' ') + '">\n' + title +
+      (r.defs ? '<defs>' + r.defs + '</defs>\n' : '') + r.body + '\n</svg>\n';
+  }
+
+  return { layers: renderLayers, node: function (n, opts) { var c = new Ctx(opts); var b = renderNode(c, n); return { defs: c.defs.join(''), body: b }; },
+    exportSvg: exportSvg, nodeBounds: nodeBounds, esc: esc, Ctx: Ctx };
+})();
+</script>
